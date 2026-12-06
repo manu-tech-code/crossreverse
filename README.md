@@ -134,9 +134,11 @@ scripts/smoke-gptk.sh
 `cargo test` runs the unit tests plus end-to-end CLI tests against a fake
 Wine. The smoke script creates a real bottle with the Game Porting Toolkit
 Wine in a temporary data folder. For the GUI, `CROSSREVERSE_GUI_SCREENSHOT=out.png`
-saves one frame and quits. `CROSSREVERSE_GUI_VIEW`, `CROSSREVERSE_GUI_RECIPE`
-and `CROSSREVERSE_GUI_CREATE` preselect a view or recipe, or create a bottle,
-for that shot.
+saves one frame and quits. `CROSSREVERSE_GUI_VIEW` (`install`, `runtimes`,
+`settings`, `tools`, `bottle-settings`) and `CROSSREVERSE_GUI_RECIPE` preselect a
+view or recipe, `CROSSREVERSE_GUI_DIALOG=1` opens the New Bottle dialog,
+`CROSSREVERSE_GUI_CREATE` creates a bottle, and `CROSSREVERSE_GUI_THEME=light|dark`
+overrides the system appearance, for that shot.
 
 ## Licences
 
