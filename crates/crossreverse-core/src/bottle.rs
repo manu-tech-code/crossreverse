@@ -25,6 +25,7 @@ pub const SECTION_BOTTLE: &str = "Bottle";
 pub const SECTION_ENV: &str = "EnvironmentVariables";
 pub const SECTION_DLL: &str = "DllOverrides";
 pub const SECTION_BACKEND_FILES: &str = "BackendFiles";
+pub const SECTION_RECIPES: &str = "Recipes";
 /// Suffix for Wine's placeholder DLLs moved aside by a backend link.
 const ORIG_SUFFIX: &str = ".cr-orig";
 
@@ -54,7 +55,11 @@ impl Bottle {
     pub fn open(name: &str, path: &Path) -> Result<Self> {
         let conf = path.join(BOTTLE_CONF);
         let config = ConfigFile::load(&conf).at(&conf)?;
-        Ok(Bottle { name: name.to_string(), path: path.to_path_buf(), config })
+        Ok(Bottle {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            config,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -70,7 +75,9 @@ impl Bottle {
     }
 
     fn bottle_key(&self, key: &str) -> Option<&str> {
-        self.config.get(SECTION_BOTTLE, key).filter(|s| !s.is_empty())
+        self.config
+            .get(SECTION_BOTTLE, key)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn arch(&self) -> WineArch {
@@ -113,7 +120,11 @@ impl Bottle {
 
     /// The backend the bottle asks for, if any.
     pub fn graphics_backend(&self) -> Result<Option<GraphicsBackend>> {
-        match self.config.get(SECTION_ENV, BACKEND_VAR).filter(|s| !s.is_empty()) {
+        match self
+            .config
+            .get(SECTION_ENV, BACKEND_VAR)
+            .filter(|s| !s.is_empty())
+        {
             Some(v) => v.parse().map(Some),
             None => Ok(None),
         }
@@ -128,9 +139,64 @@ impl Bottle {
         }
     }
 
+    /// Sync primitive: `msync` (Mach semaphores, CrossOver's WINEMSYNC),
+    /// `esync` (older runtimes) or `none`.
+    pub fn set_sync(&mut self, mode: &str) -> Result<()> {
+        let (m, e) = match mode.to_ascii_lowercase().as_str() {
+            "msync" => (Some("1"), None),
+            "esync" => (None, Some("1")),
+            "none" | "off" => (None, None),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "sync must be msync, esync or none, not '{other}'"
+                )))
+            }
+        };
+        for (var, v) in [("WINEMSYNC", m), ("WINEESYNC", e)] {
+            match v {
+                Some(v) => self.config.set(SECTION_ENV, var, v),
+                None => {
+                    self.config.remove(SECTION_ENV, var);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_mode(&self) -> &'static str {
+        if self
+            .config
+            .get(SECTION_ENV, "WINEMSYNC")
+            .is_some_and(crate::config::parse_bool)
+        {
+            "msync"
+        } else if self
+            .config
+            .get(SECTION_ENV, "WINEESYNC")
+            .is_some_and(crate::config::parse_bool)
+        {
+            "esync"
+        } else {
+            "none"
+        }
+    }
+
+    /// Recipes installed in this bottle (`[Recipes] id = unix time`).
+    pub fn installed_recipes(&self) -> Vec<String> {
+        self.config
+            .entries(SECTION_RECIPES)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
     /// `[EnvironmentVariables]` with `${VAR}` expanded against `lookup`.
     pub fn environment(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-        self.config.entries(SECTION_ENV).into_iter().map(|(k, v)| (k, expand_vars(&v, &lookup))).collect()
+        self.config
+            .entries(SECTION_ENV)
+            .into_iter()
+            .map(|(k, v)| (k, expand_vars(&v, &lookup)))
+            .collect()
     }
 
     pub fn dll_overrides(&self) -> Vec<(String, String)> {
@@ -145,19 +211,29 @@ impl Bottle {
     pub fn apply_backend_links(&mut self, plan: Option<&BackendPlan>) -> Result<bool> {
         let drive_c = self.drive_c();
         let wanted: Vec<(String, PathBuf)> = plan
-            .map(|p| p.links.iter().map(|l| (l.dest.to_string_lossy().into_owned(), l.source.clone())).collect())
+            .map(|p| {
+                p.links
+                    .iter()
+                    .map(|l| (l.dest.to_string_lossy().into_owned(), l.source.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let recorded = self.config.entries(SECTION_BACKEND_FILES);
         let mut changed = false;
 
         // 1. Remove links that are no longer wanted (or point elsewhere now).
         for (dest_rel, src) in &recorded {
-            let keep = wanted.iter().any(|(d, s)| d == dest_rel && s == Path::new(src));
+            let keep = wanted
+                .iter()
+                .any(|(d, s)| d == dest_rel && s == Path::new(src));
             if keep {
                 continue;
             }
             let dest = drive_c.join(dest_rel);
-            if fs::read_link(&dest).map(|t| t == Path::new(src)).unwrap_or(false) {
+            if fs::read_link(&dest)
+                .map(|t| t == Path::new(src))
+                .unwrap_or(false)
+            {
                 fs::remove_file(&dest).at(&dest)?;
                 let orig = with_suffix(&dest, ORIG_SUFFIX);
                 if orig.exists() {
@@ -173,7 +249,8 @@ impl Bottle {
             let dest = drive_c.join(dest_rel);
             if fs::read_link(&dest).map(|t| &t == src).unwrap_or(false) {
                 if self.config.get(SECTION_BACKEND_FILES, dest_rel).is_none() {
-                    self.config.set(SECTION_BACKEND_FILES, dest_rel, &src.to_string_lossy());
+                    self.config
+                        .set(SECTION_BACKEND_FILES, dest_rel, &src.to_string_lossy());
                     changed = true;
                 }
                 continue;
@@ -195,10 +272,16 @@ impl Bottle {
                     fs::rename(&dest, &orig).at(&dest)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::Io { path: dest, source: e }),
+                Err(e) => {
+                    return Err(Error::Io {
+                        path: dest,
+                        source: e,
+                    })
+                }
             }
             symlink(src, &dest).at(&dest)?;
-            self.config.set(SECTION_BACKEND_FILES, dest_rel, &src.to_string_lossy());
+            self.config
+                .set(SECTION_BACKEND_FILES, dest_rel, &src.to_string_lossy());
             changed = true;
         }
         Ok(changed)
@@ -223,7 +306,11 @@ mod tests {
     }
 
     fn plan(links: Vec<DllLink>) -> BackendPlan {
-        BackendPlan { backend: GraphicsBackend::Dxvk, overrides: vec![], links }
+        BackendPlan {
+            backend: GraphicsBackend::Dxvk,
+            overrides: vec![],
+            links,
+        }
     }
 
     #[test]
@@ -253,20 +340,32 @@ mod tests {
         fs::write(src_dir.join("d3d11.dll"), b"dxvk").unwrap();
         fs::write(src_dir.join("dxgi.dll"), b"dxvk").unwrap();
         let p = plan(vec![
-            DllLink { source: src_dir.join("d3d11.dll"), dest: "windows/system32/d3d11.dll".into() },
-            DllLink { source: src_dir.join("dxgi.dll"), dest: "windows/system32/dxgi.dll".into() },
+            DllLink {
+                source: src_dir.join("d3d11.dll"),
+                dest: "windows/system32/d3d11.dll".into(),
+            },
+            DllLink {
+                source: src_dir.join("dxgi.dll"),
+                dest: "windows/system32/dxgi.dll".into(),
+            },
         ]);
 
         assert!(b.apply_backend_links(Some(&p)).unwrap());
         assert_eq!(fs::read(sys.join("d3d11.dll")).unwrap(), b"dxvk");
-        assert_eq!(fs::read(sys.join("d3d11.dll.cr-orig")).unwrap(), b"wine placeholder");
+        assert_eq!(
+            fs::read(sys.join("d3d11.dll.cr-orig")).unwrap(),
+            b"wine placeholder"
+        );
         assert_eq!(b.config.entries(SECTION_BACKEND_FILES).len(), 2);
         // Idempotent.
         assert!(!b.apply_backend_links(Some(&p)).unwrap());
 
         // Switching away removes our links and restores the placeholder.
         assert!(b.apply_backend_links(None).unwrap());
-        assert_eq!(fs::read(sys.join("d3d11.dll")).unwrap(), b"wine placeholder");
+        assert_eq!(
+            fs::read(sys.join("d3d11.dll")).unwrap(),
+            b"wine placeholder"
+        );
         assert!(!sys.join("dxgi.dll").exists());
         assert!(!sys.join("d3d11.dll.cr-orig").exists());
         assert!(b.config.entries(SECTION_BACKEND_FILES).is_empty());
@@ -278,7 +377,11 @@ mod tests {
         let mut b = bottle(&t.path().join("b"));
         let sys = b.drive_c().join("windows/system32");
         // Recorded, but the user replaced it with a real file since.
-        b.config.set(SECTION_BACKEND_FILES, "windows/system32/d3d9.dll", "/gone/d3d9.dll");
+        b.config.set(
+            SECTION_BACKEND_FILES,
+            "windows/system32/d3d9.dll",
+            "/gone/d3d9.dll",
+        );
         fs::write(sys.join("d3d9.dll"), b"user file").unwrap();
         assert!(b.apply_backend_links(None).unwrap());
         assert_eq!(fs::read(sys.join("d3d9.dll")).unwrap(), b"user file");

@@ -18,6 +18,9 @@ Date: 2026-12-06. Reference: [crossover-architecture.md](crossover-architecture.
   * CrossOver itself (for side-by-side behaviour checks only; we do not run our
     bottles on its binaries or ship anything from it).
 
+> **Update 2026-12-06:** every row below has now been built. See the status
+> table in [adoption-plan.md](adoption-plan.md) and the mapping in the README.
+
 ## Component-by-component
 
 | CrossOver component (§ in report) | crossreverse today | Gap / what to build | Phase |

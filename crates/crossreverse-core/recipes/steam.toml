@@ -1,0 +1,17 @@
+id = "steam"
+name = "Steam"
+category = "Games"
+description = "Valve's game store and launcher, for Windows-only games."
+homepage = "https://store.steampowered.com"
+template = "win10_64"
+graphics = "auto"
+notes = "Sign in, then install games from the library. Games that need kernel anti-cheat will not run."
+
+[installer]
+url = "https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
+file_name = "SteamSetup.exe"
+args = ["/S"]
+
+[[launchers]]
+name = "Steam"
+exe = 'C:\Program Files (x86)\Steam\steam.exe'

@@ -13,6 +13,7 @@ echo "wine $*" >> "$WINEPREFIX/calls.log"
 case "$1" in
   wineboot)
     mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
+    [ -e "$WINEPREFIX/dosdevices/c:" ] || ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
     echo "arch=$WINEARCH" > "$WINEPREFIX/wineboot.txt"
     printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/user.reg" ;;
   winecfg) echo "$3" > "$WINEPREFIX/winver.txt" ;;
@@ -75,7 +76,10 @@ impl Fixture {
 
     fn err(&self, args: &[&str]) -> String {
         let out = self.cr(args);
-        assert!(!out.status.success(), "crossreverse {args:?} unexpectedly succeeded");
+        assert!(
+            !out.status.success(),
+            "crossreverse {args:?} unexpectedly succeeded"
+        );
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 }
@@ -87,17 +91,43 @@ fn full_bottle_lifecycle_with_fake_runtime() {
     assert!(f.ok(&["runtime", "list"]).contains("No runtimes"));
     f.ok(&["runtime", "add", "fake", rt.to_str().unwrap()]);
     let list = f.ok(&["runtime", "list"]);
-    assert!(list.contains("fake") && list.contains("wow64") && list.contains("vulkan"), "{list}");
+    assert!(
+        list.contains("fake") && list.contains("wow64") && list.contains("vulkan"),
+        "{list}"
+    );
 
     // Create: wineboot --init with WINEARCH, winecfg -v, wineserver -w.
-    f.ok(&["bottle", "create", "Games", "--template", "win10_64", "--description", "Test games"]);
+    f.ok(&[
+        "bottle",
+        "create",
+        "Games",
+        "--template",
+        "win10_64",
+        "--description",
+        "Test games",
+    ]);
     let b = f.bottle("Games");
-    assert_eq!(fs::read_to_string(b.join("wineboot.txt")).unwrap().trim(), "arch=win64");
-    assert_eq!(fs::read_to_string(b.join("winver.txt")).unwrap().trim(), "win10");
+    assert_eq!(
+        fs::read_to_string(b.join("wineboot.txt")).unwrap().trim(),
+        "arch=win64"
+    );
+    assert_eq!(
+        fs::read_to_string(b.join("winver.txt")).unwrap().trim(),
+        "win10"
+    );
     let calls = fs::read_to_string(b.join("calls.log")).unwrap();
-    assert_eq!(calls, "wine wineboot --init\nwine winecfg -v win10\nwineserver -w\n");
+    assert_eq!(
+        calls,
+        "wine wineboot --init\nwine winecfg -v win10\nwineserver -w\n"
+    );
     let conf = fs::read_to_string(b.join("bottle.conf")).unwrap();
-    for needle in ["\"Template\" = \"win10_64\"", "\"WineArch\" = \"win64\"", "\"Runtime\" = \"fake\"", "\"RuntimeStamp\"", "\"BottleID\""] {
+    for needle in [
+        "\"Template\" = \"win10_64\"",
+        "\"WineArch\" = \"win64\"",
+        "\"Runtime\" = \"fake\"",
+        "\"RuntimeStamp\"",
+        "\"BottleID\"",
+    ] {
         assert!(conf.contains(needle), "missing {needle} in\n{conf}");
     }
     // First bottle becomes the default.
@@ -109,13 +139,21 @@ fn full_bottle_lifecycle_with_fake_runtime() {
     f.ok(&["bottle", "env-var", "Games", "MY_FLAG=on"]);
     f.ok(&["bottle", "dll", "Games", "mshtml=d"]);
     let env = f.ok(&["env"]);
-    assert!(env.contains("WINEMSYNC=1") && env.contains("MY_FLAG=on") && env.contains("CR_BOTTLE=Games"), "{env}");
+    assert!(
+        env.contains("WINEMSYNC=1")
+            && env.contains("MY_FLAG=on")
+            && env.contains("CR_BOTTLE=Games"),
+        "{env}"
+    );
     assert!(env.contains("mshtml=d"), "{env}");
 
     // Run: no upgrade (stamp matches), env reaches the program.
     f.ok(&["run", "notepad.exe", "readme.txt"]);
     let run_env = fs::read_to_string(b.join("last-env.txt")).unwrap();
-    assert!(run_env.contains(&format!("WINEPREFIX={}", b.display())), "{run_env}");
+    assert!(
+        run_env.contains(&format!("WINEPREFIX={}", b.display())),
+        "{run_env}"
+    );
     assert!(run_env.contains("CR_ACTIVE_GRAPHICS_BACKEND=wined3d"));
     assert!(run_env.contains("ROSETTA_ADVERTISE_AVX=1"));
     let calls = fs::read_to_string(b.join("calls.log")).unwrap();
@@ -134,40 +172,67 @@ fn full_bottle_lifecycle_with_fake_runtime() {
 
     // Quit and rename keep working through the default link.
     f.ok(&["quit"]);
-    assert!(fs::read_to_string(b.join("calls.log")).unwrap().ends_with("wineserver -k\n"));
+    assert!(fs::read_to_string(b.join("calls.log"))
+        .unwrap()
+        .ends_with("wineserver -k\n"));
     f.ok(&["bottle", "rename", "Games", "Play"]);
     assert_eq!(f.ok(&["bottle", "default"]).trim(), "Play");
 
     // Delete needs --yes and goes to the Trash.
     assert!(f.err(&["bottle", "delete", "Play"]).contains("--yes"));
     f.ok(&["bottle", "delete", "Play", "--yes"]);
-    assert!(f.path().join(".Trash/Play (crossreverse bottle)/bottle.conf").is_file());
+    assert!(f
+        .path()
+        .join(".Trash/Play (crossreverse bottle)/bottle.conf")
+        .is_file());
     assert!(f.ok(&["bottle", "list"]).contains("No bottles"));
 }
 
 #[test]
 fn runtime_change_triggers_wineboot_update() {
     let f = Fixture::new(&["wined3d.so"]);
-    f.ok(&["runtime", "add", "fake", f.path().join("runtime").to_str().unwrap()]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
     f.ok(&["bottle", "create", "b"]);
     // Simulate a runtime update by clearing the stamp.
     let conf_path = f.bottle("b").join("bottle.conf");
     let conf = fs::read_to_string(&conf_path).unwrap();
-    let conf: String = conf.lines().filter(|l| !l.contains("RuntimeStamp")).map(|l| format!("{l}\n")).collect();
+    let conf: String = conf
+        .lines()
+        .filter(|l| !l.contains("RuntimeStamp"))
+        .map(|l| format!("{l}\n"))
+        .collect();
     fs::write(&conf_path, conf).unwrap();
 
     let dry = f.ok(&["run", "--dry-run", "cmd", "/c", "ver"]);
-    assert!(dry.contains("upgrade:  wineboot -u first") && dry.contains("command:"), "{dry}");
+    assert!(
+        dry.contains("upgrade:  wineboot -u first") && dry.contains("command:"),
+        "{dry}"
+    );
     f.ok(&["run", "cmd", "/c", "ver"]);
     let calls = fs::read_to_string(f.bottle("b").join("calls.log")).unwrap();
-    assert!(calls.ends_with("wine wineboot -u\nwineserver -w\nwine cmd /c ver\n"), "{calls}");
-    assert!(fs::read_to_string(&conf_path).unwrap().contains("RuntimeStamp"));
+    assert!(
+        calls.ends_with("wine wineboot -u\nwineserver -w\nwine cmd /c ver\n"),
+        "{calls}"
+    );
+    assert!(fs::read_to_string(&conf_path)
+        .unwrap()
+        .contains("RuntimeStamp"));
 }
 
 #[test]
 fn dxvk_backend_links_dlls_and_falls_back_cleanly() {
     let f = Fixture::new(&["wined3d.so", "winevulkan.so"]);
-    f.ok(&["runtime", "add", "fake", f.path().join("runtime").to_str().unwrap()]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
     f.ok(&["bottle", "create", "g"]);
 
     // Asking for dxvk before registering it warns and falls back.
@@ -188,8 +253,14 @@ fn dxvk_backend_links_dlls_and_falls_back_cleanly() {
     fs::write(sys32.join("d3d11.dll"), "placeholder").unwrap();
 
     f.ok(&["run", "game.exe"]);
-    assert_eq!(fs::read_to_string(sys32.join("d3d11.dll")).unwrap(), "dxvk x64");
-    assert_eq!(fs::read_to_string(f.bottle("g").join("drive_c/windows/syswow64/dxgi.dll")).unwrap(), "dxvk x32");
+    assert_eq!(
+        fs::read_to_string(sys32.join("d3d11.dll")).unwrap(),
+        "dxvk x64"
+    );
+    assert_eq!(
+        fs::read_to_string(f.bottle("g").join("drive_c/windows/syswow64/dxgi.dll")).unwrap(),
+        "dxvk x32"
+    );
     let env = fs::read_to_string(f.bottle("g").join("last-env.txt")).unwrap();
     assert!(env.contains("CR_ACTIVE_GRAPHICS_BACKEND=dxvk"), "{env}");
     assert!(env.contains("WINEDLLOVERRIDES=d3d11,dxgi=n,b"), "{env}");
@@ -197,7 +268,10 @@ fn dxvk_backend_links_dlls_and_falls_back_cleanly() {
     // Back to auto: links removed, placeholder restored.
     f.ok(&["bottle", "set", "g", "graphics", "auto"]);
     f.ok(&["run", "game.exe"]);
-    assert_eq!(fs::read_to_string(sys32.join("d3d11.dll")).unwrap(), "placeholder");
+    assert_eq!(
+        fs::read_to_string(sys32.join("d3d11.dll")).unwrap(),
+        "placeholder"
+    );
     assert!(!sys32.join("dxgi.dll").exists());
 }
 
@@ -205,12 +279,281 @@ fn dxvk_backend_links_dlls_and_falls_back_cleanly() {
 fn helpful_errors() {
     let f = Fixture::new(&[]);
     assert!(f.err(&["run", "x.exe"]).contains("no default bottle"));
-    assert!(f.err(&["bottle", "create", "x"]).contains("no Wine runtime available"));
-    f.ok(&["runtime", "add", "fake", f.path().join("runtime").to_str().unwrap()]);
-    assert!(f.err(&["bottle", "create", "x", "--template", "win95"]).contains("unknown template"));
+    assert!(f
+        .err(&["bottle", "create", "x"])
+        .contains("no Wine runtime available"));
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    assert!(f
+        .err(&["bottle", "create", "x", "--template", "win95"])
+        .contains("unknown template"));
     assert!(f.err(&["bottle", "create", "default"]).contains("reserved"));
-    assert!(f.err(&["bottle", "set", "nope", "graphics", "dxvk"]).contains("not found"));
+    assert!(f
+        .err(&["bottle", "set", "nope", "graphics", "dxvk"])
+        .contains("not found"));
     let bad = f.path().join("not-wine");
     fs::create_dir_all(&bad).unwrap();
-    assert!(f.err(&["runtime", "add", "bad", bad.to_str().unwrap()]).contains("not a usable Wine runtime"));
+    assert!(f
+        .err(&["runtime", "add", "bad", bad.to_str().unwrap()])
+        .contains("not a usable Wine runtime"));
+}
+
+/// Unicode .lnk with a LinkInfo local base path (MS-SHLLINK).
+fn lnk_bytes(target: &str) -> Vec<u8> {
+    let mut d = vec![0u8; 0x4c];
+    d[0..4].copy_from_slice(&0x4cu32.to_le_bytes());
+    d[0x14..0x18].copy_from_slice(&(0x2u32 | 0x80).to_le_bytes());
+    let mut li = vec![0u8; 0x1c];
+    let mut base = target.as_bytes().to_vec();
+    base.push(0);
+    li[4..8].copy_from_slice(&0x1cu32.to_le_bytes());
+    li[8..12].copy_from_slice(&1u32.to_le_bytes());
+    li[16..20].copy_from_slice(&0x1cu32.to_le_bytes());
+    li[24..28].copy_from_slice(&((0x1c + base.len()) as u32).to_le_bytes());
+    li.extend_from_slice(&base);
+    li.push(0);
+    let n = li.len() as u32;
+    li[0..4].copy_from_slice(&n.to_le_bytes());
+    d.extend_from_slice(&li);
+    d
+}
+
+#[test]
+fn sync_creates_and_removes_launcher_apps() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    f.ok(&["bottle", "create", "apps"]);
+    let b = f.bottle("apps");
+    fs::create_dir_all(b.join("drive_c/Tools")).unwrap();
+    fs::write(b.join("drive_c/Tools/tool.exe"), b"MZ").unwrap();
+    let sm = b.join("drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs/Tools");
+    fs::create_dir_all(&sm).unwrap();
+    fs::write(sm.join("Tool.lnk"), lnk_bytes("C:\\Tools\\tool.exe")).unwrap();
+    fs::write(
+        sm.join("Uninstall Tool.lnk"),
+        lnk_bytes("C:\\Tools\\unins000.exe"),
+    )
+    .unwrap();
+
+    let menus = f.ok(&["bottle", "menus", "apps"]);
+    assert!(
+        menus.contains("Tools/Tool  -> C:\\Tools\\tool.exe") && !menus.contains("Uninstall"),
+        "{menus}"
+    );
+    let out = f.ok(&["bottle", "sync", "apps"]);
+    assert!(out.contains("1 launchers created"), "{out}");
+    let app = f.path().join("home/Applications/apps/Tool.app");
+    let script = Command::new("/usr/bin/osadecompile")
+        .arg(app.join("Contents/Resources/Scripts/main.scpt"))
+        .output()
+        .unwrap();
+    let script = String::from_utf8_lossy(&script.stdout);
+    assert!(
+        script.contains("start --detach --bottle 'apps'") && script.contains("Tool.lnk"),
+        "{script}"
+    );
+    assert!(f.ok(&["bottle", "sync", "apps"]).contains("1 unchanged"));
+    assert!(b.join("desktopdata/menus.json").is_file());
+
+    // Shortcut removed -> launcher removed.
+    fs::remove_file(sm.join("Tool.lnk")).unwrap();
+    assert!(f.ok(&["bottle", "sync", "apps"]).contains("1 removed"));
+    assert!(!app.exists());
+
+    // Manual launcher + delete removes it.
+    f.ok(&[
+        "bottle",
+        "launcher",
+        "apps",
+        "C:\\Tools\\tool.exe",
+        "--title",
+        "My Tool",
+    ]);
+    assert!(f.path().join("home/Applications/apps/My Tool.app").exists());
+}
+
+#[test]
+fn archive_restore_copy() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    f.ok(&["bottle", "create", "orig"]);
+    fs::write(f.bottle("orig").join("drive_c/note.txt"), "hi").unwrap();
+    let arc = f.path().join("orig.crbottle");
+    f.ok(&["bottle", "archive", "orig", arc.to_str().unwrap()]);
+    f.ok(&["bottle", "restore", arc.to_str().unwrap(), "--as", "back"]);
+    f.ok(&["bottle", "copy", "orig", "twin"]);
+    for n in ["back", "twin"] {
+        assert_eq!(
+            fs::read_to_string(f.bottle(n).join("drive_c/note.txt")).unwrap(),
+            "hi"
+        );
+    }
+    let list = f.ok(&["bottle", "list"]);
+    assert!(
+        list.contains("back") && list.contains("twin") && list.contains("orig"),
+        "{list}"
+    );
+}
+
+#[test]
+fn install_recipe_with_dependency_hooks_and_compat() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    // Hook records events.
+    let hooks = f.path().join("home/scripts.d");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("10.record");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho \"$1 $3\" >> {}\n",
+            f.path().join("hooks.log").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let setup = f.path().join("setup.exe");
+    fs::write(&setup, "installer").unwrap();
+    let dep_setup = f.path().join("dep.exe");
+    fs::write(&dep_setup, "dep").unwrap();
+    let recipes = f.path().join("home/recipes");
+    fs::create_dir_all(&recipes).unwrap();
+    fs::write(
+        recipes.join("dep.toml"),
+        format!("id = \"testdep\"\nname = \"Test Dep\"\ncomponent = true\n[installer]\nurl = \"file://{}\"\nargs = [\"/q\"]\n", dep_setup.display()),
+    )
+    .unwrap();
+    let app = f.path().join("app.toml");
+    fs::write(
+        &app,
+        format!(
+            r#"id = "testapp"
+name = "Test App"
+template = "win10_64"
+dependencies = ["testdep"]
+sync = "msync"
+env = {{ APP_MODE = "fast" }}
+dll_overrides = {{ mshtml = "d" }}
+[installer]
+url = "file://{}"
+args = ["/S"]
+[[registry]]
+when = "post"
+content = """
+[HKEY_CURRENT_USER\\Software\\TestApp]
+"Installed"="1"
+"""
+[[launchers]]
+name = "Test App"
+exe = 'C:\Program Files\Test\app.exe'
+[[compat]]
+id = "testapp-rule"
+exe = "app.exe"
+env = {{ RULE_ON = "1" }}
+"#,
+            setup.display()
+        ),
+    )
+    .unwrap();
+
+    assert!(f
+        .ok(&["recipes", "show", app.to_str().unwrap()])
+        .contains("plan:      testdep -> testapp"));
+    let out = f.cr(&["install", app.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("no pinned checksum"), "{stderr}");
+    let b = f.bottle("Test App");
+    let calls = fs::read_to_string(b.join("calls.log")).unwrap();
+    let dep_pos = calls.find("dep.exe /q").expect("dependency ran");
+    let app_pos = calls.find("setup.exe /S").expect("app installer ran");
+    assert!(dep_pos < app_pos, "{calls}");
+    assert!(calls.contains("wine regedit /S Z:"), "{calls}");
+    let conf = fs::read_to_string(b.join("bottle.conf")).unwrap();
+    for needle in [
+        "[Recipes]",
+        "\"testdep\"",
+        "\"testapp\"",
+        "\"WINEMSYNC\" = \"1\"",
+        "\"APP_MODE\" = \"fast\"",
+        "\"mshtml\" = \"d\"",
+    ] {
+        assert!(conf.contains(needle), "missing {needle}\n{conf}");
+    }
+    assert!(b
+        .join("drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs/Test App.lnk")
+        .is_file());
+    assert!(f
+        .ok(&[
+            "compat",
+            "check",
+            "-b",
+            "Test App",
+            "C:\\Program Files\\Test\\app.exe"
+        ])
+        .contains("testapp-rule"));
+    let hooks_log = fs::read_to_string(f.path().join("hooks.log")).unwrap();
+    assert!(
+        hooks_log.contains("create win10_64") && hooks_log.contains("install testapp"),
+        "{hooks_log}"
+    );
+
+    // Installing again into the same bottle skips the dependency.
+    let out = f.cr(&["install", app.to_str().unwrap(), "--bottle", "Test App"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Already present: testdep"));
+}
+
+#[test]
+fn unlisted_install_and_recipe_listing() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    let list = f.ok(&["recipes", "list"]);
+    assert!(
+        list.contains("steam") && !list.contains("vcrun2022"),
+        "{list}"
+    );
+    assert!(f.ok(&["recipes", "list", "--all"]).contains("vcrun2022"));
+    assert!(f.ok(&["recipes", "search", "zip"]).contains("7zip"));
+    let setup = f.path().join("MySetup.exe");
+    fs::write(&setup, "x").unwrap();
+    f.ok(&[
+        "install",
+        "--installer",
+        setup.to_str().unwrap(),
+        "--installer-arg",
+        "/VERYSILENT",
+        "--new-bottle",
+        "Mine",
+    ]);
+    let calls = fs::read_to_string(f.bottle("Mine").join("calls.log")).unwrap();
+    assert!(calls.contains("MySetup.exe /VERYSILENT"), "{calls}");
+    assert!(fs::read_to_string(f.bottle("Mine").join("bottle.conf"))
+        .unwrap()
+        .contains("\"unlisted\""));
+    assert!(f.err(&["install"]).contains("--installer"));
 }

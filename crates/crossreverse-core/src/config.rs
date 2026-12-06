@@ -45,7 +45,10 @@ impl Default for ConfigFile {
 impl ConfigFile {
     pub fn new() -> Self {
         ConfigFile {
-            sections: vec![Section { name: String::new(), items: Vec::new() }],
+            sections: vec![Section {
+                name: String::new(),
+                items: Vec::new(),
+            }],
         }
     }
 
@@ -64,10 +67,14 @@ impl ConfigFile {
             let trimmed = line.trim();
             if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
                 let name = trimmed[1..trimmed.len() - 1].trim().to_string();
-                cfg.sections.push(Section { name, items: Vec::new() });
+                cfg.sections.push(Section {
+                    name,
+                    items: Vec::new(),
+                });
                 continue;
             }
-            let item = if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            let item = if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#')
+            {
                 Item::Raw(line.to_string())
             } else {
                 match parse_entry(trimmed) {
@@ -75,7 +82,11 @@ impl ConfigFile {
                     None => Item::Raw(line.to_string()),
                 }
             };
-            cfg.sections.last_mut().expect("preamble exists").items.push(item);
+            cfg.sections
+                .last_mut()
+                .expect("preamble exists")
+                .items
+                .push(item);
         }
         cfg
     }
@@ -92,20 +103,31 @@ impl ConfigFile {
     }
 
     fn section(&self, name: &str) -> Option<&Section> {
-        self.sections.iter().find(|s| s.name.eq_ignore_ascii_case(name))
+        self.sections
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
     fn section_mut_or_create(&mut self, name: &str) -> &mut Section {
-        if let Some(i) = self.sections.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
+        if let Some(i) = self
+            .sections
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name))
+        {
             return &mut self.sections[i];
         }
         // Keep a blank line between sections for readability.
         if let Some(last) = self.sections.last_mut() {
-            if !last.items.is_empty() && !matches!(last.items.last(), Some(Item::Raw(r)) if r.trim().is_empty()) {
+            if !last.items.is_empty()
+                && !matches!(last.items.last(), Some(Item::Raw(r)) if r.trim().is_empty())
+            {
                 last.items.push(Item::Raw(String::new()));
             }
         }
-        self.sections.push(Section { name: name.to_string(), items: Vec::new() });
+        self.sections.push(Section {
+            name: name.to_string(),
+            items: Vec::new(),
+        });
         self.sections.last_mut().unwrap()
     }
 
@@ -114,10 +136,16 @@ impl ConfigFile {
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.section(section)?.items.iter().rev().find_map(|i| match i {
-            Item::Entry { key: k, value } if k.eq_ignore_ascii_case(key) => Some(value.as_str()),
-            _ => None,
-        })
+        self.section(section)?
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::Entry { key: k, value } if k.eq_ignore_ascii_case(key) => {
+                    Some(value.as_str())
+                }
+                _ => None,
+            })
     }
 
     pub fn get_or<'a>(&'a self, section: &str, key: &str, default: &'a str) -> &'a str {
@@ -146,16 +174,27 @@ impl ConfigFile {
             .rposition(|i| !matches!(i, Item::Raw(r) if r.trim().is_empty()))
             .map(|p| p + 1)
             .unwrap_or(0);
-        sec.items.insert(pos, Item::Entry { key: key.to_string(), value: value.to_string() });
+        sec.items.insert(
+            pos,
+            Item::Entry {
+                key: key.to_string(),
+                value: value.to_string(),
+            },
+        );
     }
 
     /// Removes a key; returns whether it existed.
     pub fn remove(&mut self, section: &str, key: &str) -> bool {
-        let Some(sec) = self.sections.iter_mut().find(|s| s.name.eq_ignore_ascii_case(section)) else {
+        let Some(sec) = self
+            .sections
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(section))
+        else {
             return false;
         };
         let before = sec.items.len();
-        sec.items.retain(|i| !matches!(i, Item::Entry { key: k, .. } if k.eq_ignore_ascii_case(key)));
+        sec.items
+            .retain(|i| !matches!(i, Item::Entry { key: k, .. } if k.eq_ignore_ascii_case(key)));
         before != sec.items.len()
     }
 
@@ -165,7 +204,9 @@ impl ConfigFile {
         if let Some(sec) = self.section(section) {
             for item in &sec.items {
                 if let Item::Entry { key, value } = item {
-                    if let Some(existing) = out.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    if let Some(existing) =
+                        out.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    {
                         existing.1 = value.clone();
                     } else {
                         out.push((key.clone(), value.clone()));
@@ -177,12 +218,17 @@ impl ConfigFile {
     }
 
     pub fn section_names(&self) -> Vec<String> {
-        self.sections.iter().filter(|s| !s.name.is_empty()).map(|s| s.name.clone()).collect()
+        self.sections
+            .iter()
+            .filter(|s| !s.name.is_empty())
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     pub fn remove_section(&mut self, name: &str) -> bool {
         let before = self.sections.len();
-        self.sections.retain(|s| s.name.is_empty() || !s.name.eq_ignore_ascii_case(name));
+        self.sections
+            .retain(|s| s.name.is_empty() || !s.name.eq_ignore_ascii_case(name));
         before != self.sections.len()
     }
 }
@@ -246,7 +292,10 @@ impl LayeredConfig {
 }
 
 pub fn parse_bool(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Expands `${NAME}` using `lookup`; unknown names expand to "".
@@ -348,7 +397,10 @@ mod tests {
         let c = ConfigFile::parse(SAMPLE);
         assert_eq!(c.get("bottle", "template"), Some("win10_64"));
         assert_eq!(c.get("Bottle", "WineArch"), Some("win64"));
-        assert_eq!(c.get("EnvironmentVariables", "CR_GRAPHICS_BACKEND"), Some("dxvk"));
+        assert_eq!(
+            c.get("EnvironmentVariables", "CR_GRAPHICS_BACKEND"),
+            Some("dxvk")
+        );
         assert_eq!(c.get("Bottle", "Missing"), None);
     }
 
@@ -359,10 +411,15 @@ mod tests {
         c.set("Bottle", "Template", "win11_64");
         let text = c.to_string();
         assert!(text.starts_with(";; header comment\n[Bottle]\n\"Template\" = \"win11_64\"\n"));
-        assert!(text.contains("\"WineArch\" = \"win64\"\n\"Description\" = \"Games\"\n\n[EnvironmentVariables]"));
+        assert!(text.contains(
+            "\"WineArch\" = \"win64\"\n\"Description\" = \"Games\"\n\n[EnvironmentVariables]"
+        ));
         assert!(text.contains("; keep me"));
         assert_eq!(ConfigFile::parse(&text), ConfigFile::parse(&text.clone()));
-        assert_eq!(ConfigFile::parse(&text).get("Bottle", "Description"), Some("Games"));
+        assert_eq!(
+            ConfigFile::parse(&text).get("Bottle", "Description"),
+            Some("Games")
+        );
     }
 
     #[test]
@@ -396,8 +453,14 @@ mod tests {
     #[test]
     fn expands_variables() {
         let f = |n: &str| (n == "HOME").then(|| "/Users/me".to_string());
-        assert_eq!(expand_vars("${HOME}/Bottles:$$x:${NOPE}", f), "/Users/me/Bottles:$x:");
-        assert_eq!(expand_vars("plain $ and ${unterminated", f), "plain $ and ${unterminated");
+        assert_eq!(
+            expand_vars("${HOME}/Bottles:$$x:${NOPE}", f),
+            "/Users/me/Bottles:$x:"
+        );
+        assert_eq!(
+            expand_vars("plain $ and ${unterminated", f),
+            "plain $ and ${unterminated"
+        );
     }
 
     #[test]

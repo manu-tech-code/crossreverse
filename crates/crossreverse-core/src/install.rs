@@ -1,0 +1,629 @@
+//! The install engine: runs a recipe and its dependencies into a bottle.
+//!
+//! Mirrors the order CrossOver's engine uses (`cxaiecore`):
+//! resolve dependencies → pick or create the bottle → per recipe: bottle
+//! settings → Windows version → registry (pre) → download/locate installer
+//! → run it and check the result → registry (post) → shortcuts → record.
+//! Then it syncs launchers and runs `install` hooks. An unlisted installer
+//! (no recipe) takes the same path with an empty recipe.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use crate::bottle::{Bottle, SECTION_DLL, SECTION_ENV, SECTION_RECIPES};
+use crate::compat;
+use crate::desktop::{self, SyncReport};
+use crate::error::{Error, IoContext, Result};
+use crate::hooks;
+use crate::launcher::{cli_executable, LaunchOptions, Launcher, RunMode};
+use crate::lnk;
+use crate::recipe::{Catalog, InstallerKind, InstallerSpec, Recipe};
+use crate::template;
+
+/// Where to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Existing(String),
+    New {
+        name: String,
+        template: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallRequest {
+    /// `None` = unlisted application (needs `installer_file`).
+    pub recipe: Option<String>,
+    pub target: Target,
+    /// Use this local file instead of downloading the main installer.
+    pub installer_file: Option<PathBuf>,
+    /// Extra arguments for an unlisted installer.
+    pub installer_args: Vec<String>,
+    pub skip_dependencies: bool,
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Step(String),
+    Info(String),
+    Warning(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstallReport {
+    pub bottle: String,
+    pub installed: Vec<String>,
+    pub skipped: Vec<String>,
+    pub launchers: SyncReport,
+    pub warnings: Vec<String>,
+}
+
+pub struct Installer<'a> {
+    pub launcher: &'a Launcher<'a>,
+    pub catalog: &'a Catalog,
+}
+
+/// `Z:\path\to\file` for a Unix path (Wine maps Z: to /).
+pub fn z_path(p: &Path) -> String {
+    format!("Z:{}", p.to_string_lossy().replace('/', "\\"))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).at(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).at(path)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn url_key(url: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    h.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Downloads `url` into `cache_dir/downloads/…` with curl (reusing a cached
+/// copy) and checks `sha256` when given. Returns the local file and the
+/// computed hash.
+pub fn fetch(
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String)> {
+    let name = file_name.map(str::to_string).unwrap_or_else(|| {
+        url.rsplit('/')
+            .next()
+            .unwrap_or("download")
+            .split('?')
+            .next()
+            .unwrap_or("download")
+            .to_string()
+    });
+    let name = if name.is_empty() {
+        "download".to_string()
+    } else {
+        name
+    };
+    let dir = cache_dir.join("downloads").join(
+        sha256
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| url_key(url)),
+    );
+    fs::create_dir_all(&dir).at(&dir)?;
+    let dest = dir.join(&name);
+    if dest.is_file() {
+        let got = sha256_file(&dest)?;
+        if sha256.is_none_or(|want| want.eq_ignore_ascii_case(&got)) {
+            progress(Progress::Info(format!("Using cached {name}")));
+            return Ok((dest, got));
+        }
+        let _ = fs::remove_file(&dest);
+    }
+    progress(Progress::Step(format!("Downloading {name}")));
+    let part = dir.join(format!("{name}.part"));
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-fL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "30",
+            "--silent",
+            "--show-error",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(url)
+        .output()
+        .at("/usr/bin/curl")?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&part);
+        return Err(Error::CommandFailed {
+            command: format!("download {url}"),
+            status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let got = sha256_file(&part)?;
+    if let Some(want) = sha256 {
+        if !want.eq_ignore_ascii_case(&got) {
+            let _ = fs::remove_file(&part);
+            return Err(Error::Unsupported(format!(
+                "checksum mismatch for {name}: expected {want}, got {got}"
+            )));
+        }
+    } else {
+        progress(Progress::Warning(format!(
+            "{name} has no pinned checksum; downloaded file SHA-256 is {got}"
+        )));
+    }
+    fs::rename(&part, &dest).at(&part)?;
+    Ok((dest, got))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl<'a> Installer<'a> {
+    pub fn new(launcher: &'a Launcher<'a>, catalog: &'a Catalog) -> Self {
+        Installer { launcher, catalog }
+    }
+
+    pub fn install(
+        &self,
+        req: &InstallRequest,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<InstallReport> {
+        let mut report = InstallReport::default();
+        // 1. Plan.
+        let plan: Vec<Recipe> = match &req.recipe {
+            Some(id) => {
+                let mut order = self.catalog.resolve(id)?;
+                if req.skip_dependencies {
+                    order.retain(|r| r.id.eq_ignore_ascii_case(id));
+                }
+                order
+            }
+            None => {
+                let file = req.installer_file.as_ref().ok_or_else(|| {
+                    Error::Unsupported("an unlisted install needs an installer file".into())
+                })?;
+                let name = file
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let kind = match file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("msi") => InstallerKind::Msi,
+                    _ => InstallerKind::Exe,
+                };
+                vec![Recipe {
+                    id: "unlisted".into(),
+                    name: format!("Unlisted application ({name})"),
+                    description: String::new(),
+                    category: String::new(),
+                    notes: None,
+                    homepage: None,
+                    template: None,
+                    dependencies: vec![],
+                    component: false,
+                    graphics: None,
+                    sync: None,
+                    winver: None,
+                    env: Default::default(),
+                    dll_overrides: Default::default(),
+                    installer: Some(InstallerSpec {
+                        kind,
+                        args: req.installer_args.clone(),
+                        ok_exit_codes: vec![0],
+                        ..Default::default()
+                    }),
+                    registry: vec![],
+                    launchers: vec![],
+                    compat: vec![],
+                    source: "unlisted".into(),
+                }]
+            }
+        };
+        let main = plan.last().expect("plan has the main recipe").clone();
+
+        // 2. Bottle.
+        let bottle_name = match &req.target {
+            Target::Existing(n) => self.launcher.store.open(Some(n))?.name,
+            Target::New {
+                name,
+                template: tpl,
+            } => {
+                let tpl_id = tpl
+                    .clone()
+                    .or_else(|| main.template.clone())
+                    .unwrap_or_else(|| self.launcher.settings.default_template().to_string());
+                let tpl = template::find(&tpl_id)?;
+                progress(Progress::Step(format!(
+                    "Creating bottle '{name}' ({})",
+                    tpl.description
+                )));
+                self.launcher
+                    .create_bottle(name, tpl, req.runtime.as_deref(), Some(&main.name), None)?
+                    .name
+            }
+        };
+        report.bottle = bottle_name.clone();
+
+        // 3. Each recipe.
+        for recipe in &plan {
+            let is_main = recipe.id == main.id;
+            let bottle = self.launcher.store.open(Some(&bottle_name))?;
+            if !is_main
+                && bottle
+                    .installed_recipes()
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&recipe.id))
+            {
+                progress(Progress::Info(format!(
+                    "{} is already installed",
+                    recipe.name
+                )));
+                report.skipped.push(recipe.id.clone());
+                continue;
+            }
+            progress(Progress::Step(format!("Installing {}", recipe.name)));
+            self.install_one(
+                &bottle_name,
+                recipe,
+                if is_main {
+                    req.installer_file.as_deref()
+                } else {
+                    None
+                },
+                &mut report,
+                progress,
+            )?;
+            report.installed.push(recipe.id.clone());
+        }
+
+        // 4. Launchers and hooks.
+        progress(Progress::Step("Updating launchers".into()));
+        let bottle = self.launcher.store.open(Some(&bottle_name))?;
+        report.launchers = desktop::sync(
+            &bottle,
+            &self.launcher.settings.launchers_dir(),
+            &cli_executable(),
+        )?;
+        for e in &report.launchers.errors {
+            report.warnings.push(e.clone());
+        }
+        for p in hooks::run(
+            &self.launcher.settings.user_dir,
+            &bottle.path,
+            &bottle.name,
+            "install",
+            &[&main.id],
+        ) {
+            report.warnings.push(p);
+        }
+        Ok(report)
+    }
+
+    fn run(&self, bottle: &str, mode: RunMode, opts: LaunchOptions) -> Result<i32> {
+        let p = self.launcher.prepare(Some(bottle), mode, &opts)?;
+        let status = self.launcher.execute(p)?;
+        Ok(status.code().unwrap_or(-1))
+    }
+
+    fn wait(&self, bottle: &str) -> Result<()> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        self.run(
+            bottle,
+            RunMode::Wineserver {
+                args: vec!["-w".into()],
+            },
+            opts,
+        )?;
+        Ok(())
+    }
+
+    fn import_registry(&self, bottle: &Bottle, content: &str, tag: &str) -> Result<()> {
+        let tmp = bottle.path.join(format!("crossreverse-{tag}.reg"));
+        let body = if content.trim_start().starts_with("Windows Registry Editor")
+            || content.trim_start().starts_with("REGEDIT4")
+        {
+            content.to_string()
+        } else {
+            format!("Windows Registry Editor Version 5.00\n\n{content}\n")
+        };
+        fs::write(&tmp, body).at(&tmp)?;
+        let code = self.run(
+            &bottle.name,
+            RunMode::Exe {
+                program: "regedit".into(),
+                args: vec!["/S".into(), z_path(&tmp)],
+            },
+            LaunchOptions::default(),
+        );
+        let _ = fs::remove_file(&tmp);
+        match code? {
+            0 => Ok(()),
+            c => Err(Error::CommandFailed {
+                command: "regedit".into(),
+                status: format!("exit code {c}"),
+            }),
+        }
+    }
+
+    fn install_one(
+        &self,
+        bottle_name: &str,
+        r: &Recipe,
+        local: Option<&Path>,
+        report: &mut InstallReport,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        // Settings stored in the bottle.
+        {
+            let _lock = crate::lock::BottleLock::acquire(
+                &self.launcher.store.open(Some(bottle_name))?.path,
+            )?;
+            let mut b = self.launcher.store.open(Some(bottle_name))?;
+            if let Some(g) = r.graphics.as_deref().filter(|g| *g != "auto") {
+                b.set_graphics_backend(Some(g.parse()?));
+            }
+            if let Some(s) = &r.sync {
+                b.set_sync(s)?;
+            }
+            for (k, v) in &r.env {
+                b.config.set(SECTION_ENV, k, v);
+            }
+            for (k, v) in &r.dll_overrides {
+                b.config.set(SECTION_DLL, k, v);
+            }
+            b.save()?;
+        }
+        let bottle = self.launcher.store.open(Some(bottle_name))?;
+        if let Some(v) = &r.winver {
+            progress(Progress::Info(format!("Setting Windows version to {v}")));
+            self.run(
+                bottle_name,
+                RunMode::Exe {
+                    program: "winecfg".into(),
+                    args: vec!["-v".into(), v.clone()],
+                },
+                LaunchOptions::default(),
+            )?;
+            let mut b = self.launcher.store.open(Some(bottle_name))?;
+            b.set_bottle_value("WindowsVersion", v);
+            b.save()?;
+        }
+        for (i, step) in r
+            .registry
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.when == "pre")
+        {
+            progress(Progress::Info("Applying registry settings".into()));
+            self.import_registry(&bottle, &step.content, &format!("{}-pre{i}", r.id))?;
+        }
+        if let Some(spec) = &r.installer {
+            let file = match (local, &spec.url) {
+                (Some(f), _) => {
+                    if !f.is_file() {
+                        return Err(Error::Unsupported(format!(
+                            "installer {} does not exist",
+                            f.display()
+                        )));
+                    }
+                    f.to_path_buf()
+                }
+                (None, Some(url)) => {
+                    fetch(
+                        url,
+                        spec.sha256.as_deref(),
+                        spec.file_name.as_deref(),
+                        &self.launcher.settings.cache_dir(),
+                        &mut |p| {
+                            if let Progress::Warning(w) = &p {
+                                report.warnings.push(w.clone());
+                            }
+                            progress(p)
+                        },
+                    )?
+                    .0
+                }
+                (None, None) => {
+                    return Err(Error::Unsupported(format!(
+                        "recipe '{}' has no installer URL; pass an installer file",
+                        r.id
+                    )))
+                }
+            };
+            let opts = LaunchOptions {
+                extra_env: spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                dll_overrides: spec.dll_overrides.clone(),
+                ..Default::default()
+            };
+            match spec.kind {
+                InstallerKind::Zip => {
+                    let dest = desktop::windows_to_unix(
+                        &bottle.path,
+                        spec.extract_to.as_deref().expect("validated"),
+                    )
+                    .ok_or_else(|| {
+                        Error::Unsupported("extract_to is not on a mapped drive".into())
+                    })?;
+                    fs::create_dir_all(&dest).at(&dest)?;
+                    progress(Progress::Info(format!("Extracting to {}", dest.display())));
+                    let out = Command::new("/usr/bin/ditto")
+                        .args(["-x", "-k"])
+                        .arg(&file)
+                        .arg(&dest)
+                        .output()
+                        .at("/usr/bin/ditto")?;
+                    if !out.status.success() {
+                        return Err(Error::CommandFailed {
+                            command: "ditto -x -k".into(),
+                            status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                        });
+                    }
+                }
+                kind => {
+                    let mode = if kind == InstallerKind::Msi {
+                        let mut args = vec!["/i".to_string(), z_path(&file)];
+                        args.extend(spec.args.iter().cloned());
+                        RunMode::Exe {
+                            program: "msiexec".into(),
+                            args,
+                        }
+                    } else {
+                        RunMode::Exe {
+                            program: file.to_string_lossy().into_owned(),
+                            args: spec.args.clone(),
+                        }
+                    };
+                    progress(Progress::Info(format!(
+                        "Running {}",
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    )));
+                    let code = self.run(bottle_name, mode, opts)?;
+                    if !spec.ok_exit_codes.contains(&code) {
+                        return Err(Error::CommandFailed {
+                            command: format!("{} installer", r.name),
+                            status: format!("exit code {code}"),
+                        });
+                    }
+                }
+            }
+            self.wait(bottle_name)?;
+        }
+        for (i, step) in r
+            .registry
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.when == "post")
+        {
+            progress(Progress::Info("Applying registry settings".into()));
+            self.import_registry(&bottle, &step.content, &format!("{}-post{i}", r.id))?;
+        }
+        if !r.compat.is_empty() {
+            compat::add_bottle_rules(&bottle.path, &r.compat)?;
+        }
+        // Recipe launchers become Start Menu shortcuts, like on Windows.
+        for l in &r.launchers {
+            let programs = bottle
+                .drive_c()
+                .join("ProgramData/Microsoft/Windows/Start Menu/Programs");
+            fs::create_dir_all(&programs).at(&programs)?;
+            let workdir = l.exe.rsplit_once('\\').map(|(d, _)| d).unwrap_or("");
+            let lnk_path = programs.join(format!("{}.lnk", l.name.replace(['/', ':'], "-")));
+            fs::write(
+                &lnk_path,
+                lnk::write(&l.exe, &l.args.join(" "), workdir, &l.name),
+            )
+            .at(&lnk_path)?;
+            if desktop::windows_to_unix(&bottle.path, &l.exe).is_none_or(|p| !p.exists()) {
+                report.warnings.push(format!(
+                    "launcher '{}' points to {}, which does not exist yet",
+                    l.name, l.exe
+                ));
+            }
+        }
+        let mut b = self.launcher.store.open(Some(bottle_name))?;
+        b.config.set(SECTION_RECIPES, &r.id, &now().to_string());
+        b.save()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_paths_and_hashes() {
+        assert_eq!(z_path(Path::new("/tmp/a b/x.reg")), "Z:\\tmp\\a b\\x.reg");
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f");
+        fs::write(&f, "abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn fetch_downloads_verifies_and_caches() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("setup.exe");
+        fs::write(&src, "abc").unwrap();
+        let url = format!("file://{}", src.display());
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut log = Vec::new();
+        let (p, h) = fetch(&url, Some(good), None, &t.path().join("cache"), &mut |e| {
+            log.push(e)
+        })
+        .unwrap();
+        assert_eq!(h, good);
+        assert_eq!(p.file_name().unwrap(), "setup.exe");
+        fs::remove_file(&src).unwrap();
+        let (p2, _) = fetch(&url, Some(good), None, &t.path().join("cache"), &mut |e| {
+            log.push(e)
+        })
+        .unwrap();
+        assert_eq!(p, p2);
+        assert!(log
+            .iter()
+            .any(|e| matches!(e, Progress::Info(m) if m.contains("cached"))));
+        fs::write(&src, "evil").unwrap();
+        let bad = fetch(
+            &url,
+            Some(&"0".repeat(64)),
+            Some("x.exe"),
+            &t.path().join("cache"),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(bad.to_string().contains("checksum mismatch"));
+        let mut warned = false;
+        fetch(
+            &url,
+            None,
+            Some("y.exe"),
+            &t.path().join("cache"),
+            &mut |e| warned |= matches!(e, Progress::Warning(_)),
+        )
+        .unwrap();
+        assert!(warned);
+    }
+}

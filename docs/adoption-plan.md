@@ -8,7 +8,25 @@ Language: **Rust** (Cargo workspace), chosen by the user on 2026-12-06. It
 matches Craft Anything. The GUI in phase 4 links `crossreverse-core` directly
 (egui) or through a C ABI from SwiftUI.
 
-Status: plan approved on 2026-12-06. Phase 1 has been implemented (see README).
+Status: plan approved on 2026-12-06. **All phases are built** (2026-12-06):
+
+| Phase | Status | Verified on real Wine (GPTK 1.1 / wine-7.7) |
+|---|---|---|
+| 1 Core + CLI | done | bottle create, `cmd /c ver` → Windows 10 |
+| 2 Desktop integration | done | Wine-made `.lnk` → launcher app with icon → opening it starts Notepad |
+| 3 Recipes, compat, hooks | done | recipe set winver (→ 6.1.7601), imported registry, our `.lnk` opened by Wine |
+| 4 GUI | done | bottle created from the app; bottle, install and runtimes views rendered |
+| 5 Runtimes, doctor, signing | done | `doctor` all green; bundled app built and ad-hoc signed |
+| 6 Updates | done | file-feed tests; no public feed configured yet |
+
+Not done, and why:
+- **Dock name via an in-process loader**: needs a patched Wine. Launchers
+  are AppleScript applets, so the Dock shows Wine's process name.
+- **Developer ID signing and notarisation**: needs the user's Apple
+  Developer account. `scripts/bundle.sh` supports both through
+  `CODESIGN_IDENTITY` / `NOTARY_PROFILE`.
+- **A bundled Wine build**: CrossReverse installs runtimes on request
+  (`runtime install`) instead of shipping one.
 
 ## Phase 1: Core engine + `crossreverse` CLI
 * `crossreverse-core` crate:

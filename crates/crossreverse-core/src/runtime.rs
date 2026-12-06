@@ -69,11 +69,16 @@ pub struct WineRuntime {
 impl WineRuntime {
     /// Inspects `path` (a runtime root or an app bundle containing one).
     pub fn detect(name: &str, path: &Path) -> Result<Self> {
-        let invalid = |reason: &str| Error::InvalidRuntime { path: path.to_path_buf(), reason: reason.to_string() };
+        let invalid = |reason: &str| Error::InvalidRuntime {
+            path: path.to_path_buf(),
+            reason: reason.to_string(),
+        };
         if path.components().any(|c| c.as_os_str() == "CrossOver.app") {
             // CrossOver's Wine is driven by its own licensed launcher; we do
             // not run bottles on CodeWeavers' binaries.
-            return Err(invalid("CrossOver's bundled Wine is not supported as a runtime"));
+            return Err(invalid(
+                "CrossOver's bundled Wine is not supported as a runtime",
+            ));
         }
         let root = runtime_root_candidates(path)
             .into_iter()
@@ -141,7 +146,10 @@ impl WineRuntime {
 
     /// `wine --version`, if it can be run.
     pub fn version(&self) -> Option<String> {
-        let out = std::process::Command::new(&self.wine).arg("--version").output().ok()?;
+        let out = std::process::Command::new(&self.wine)
+            .arg("--version")
+            .output()
+            .ok()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
@@ -158,7 +166,9 @@ fn runtime_root_candidates(path: &Path) -> Vec<PathBuf> {
 
 /// Well-known install locations checked when nothing is registered.
 pub fn well_known_runtimes() -> Vec<(&'static str, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let mut out = Vec::new();
     for (name, app) in [
         ("gptk", "Game Porting Toolkit.app"),
@@ -182,12 +192,18 @@ pub struct Component {
 impl Component {
     /// Directory with 64-bit PE DLLs (`x86_64-windows` or DXVK's `x64`).
     pub fn dir64(&self) -> Option<PathBuf> {
-        ["x86_64-windows", "x64"].iter().map(|d| self.root.join(d)).find(|p| p.is_dir())
+        ["x86_64-windows", "x64"]
+            .iter()
+            .map(|d| self.root.join(d))
+            .find(|p| p.is_dir())
     }
 
     /// Directory with 32-bit PE DLLs (`i386-windows` or DXVK's `x32`).
     pub fn dir32(&self) -> Option<PathBuf> {
-        ["i386-windows", "x32"].iter().map(|d| self.root.join(d)).find(|p| p.is_dir())
+        ["i386-windows", "x32"]
+            .iter()
+            .map(|d| self.root.join(d))
+            .find(|p| p.is_dir())
     }
 }
 
@@ -205,7 +221,11 @@ impl RuntimeRegistry {
         let file = ConfigFile::load(&path).at(&path)?;
         // Tests and portable setups can turn off probing of /Applications.
         let discover = std::env::var_os("CROSSREVERSE_NO_DISCOVERY").is_none();
-        Ok(RuntimeRegistry { path, file, discover })
+        Ok(RuntimeRegistry {
+            path,
+            file,
+            discover,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -259,13 +279,20 @@ impl RuntimeRegistry {
         if let Some(n) = name.or(default) {
             return self.get(n);
         }
-        self.list().into_iter().find_map(|r| r.ok()).ok_or(Error::NoRuntime)
+        self.list()
+            .into_iter()
+            .find_map(|r| r.ok())
+            .ok_or(Error::NoRuntime)
     }
 
     pub fn add(&mut self, name: &str, path: &Path) -> Result<WineRuntime> {
         validate_simple_name(name)?;
         let rt = WineRuntime::detect(name, path)?;
-        self.file.set(&format!("runtime:{name}"), "Path", &rt.root.to_string_lossy());
+        self.file.set(
+            &format!("runtime:{name}"),
+            "Path",
+            &rt.root.to_string_lossy(),
+        );
         Ok(rt)
     }
 
@@ -278,7 +305,10 @@ impl RuntimeRegistry {
             .file
             .get(&format!("component:{name}"), "Path")
             .ok_or_else(|| Error::ComponentNotFound(name.to_string()))?;
-        Ok(Component { name: name.to_string(), root: PathBuf::from(path) })
+        Ok(Component {
+            name: name.to_string(),
+            root: PathBuf::from(path),
+        })
     }
 
     pub fn components(&self) -> Vec<Component> {
@@ -292,14 +322,21 @@ impl RuntimeRegistry {
 
     pub fn add_component(&mut self, name: &str, path: &Path) -> Result<Component> {
         validate_simple_name(name)?;
-        let c = Component { name: name.to_string(), root: path.to_path_buf() };
+        let c = Component {
+            name: name.to_string(),
+            root: path.to_path_buf(),
+        };
         if c.dir64().is_none() && c.dir32().is_none() {
             return Err(Error::Unsupported(format!(
                 "'{}' has no x86_64-windows/x64 or i386-windows/x32 directory",
                 path.display()
             )));
         }
-        self.file.set(&format!("component:{name}"), "Path", &path.to_string_lossy());
+        self.file.set(
+            &format!("component:{name}"),
+            "Path",
+            &path.to_string_lossy(),
+        );
         Ok(c)
     }
 
@@ -309,11 +346,16 @@ impl RuntimeRegistry {
 }
 
 fn validate_simple_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     if ok {
         Ok(())
     } else {
-        Err(Error::Unsupported(format!("'{name}' is not a valid name (use letters, digits, '-', '_', '.')")))
+        Err(Error::Unsupported(format!(
+            "'{name}' is not a valid name (use letters, digits, '-', '_', '.')"
+        )))
     }
 }
 
@@ -349,7 +391,12 @@ mod tests {
     #[test]
     fn detects_new_wow64_layout() {
         let t = tempfile::tempdir().unwrap();
-        fake_runtime(t.path(), &["wine", "wineserver"], &["ntdll.so", "winevulkan.so"], &["lib/wine/i386-windows"]);
+        fake_runtime(
+            t.path(),
+            &["wine", "wineserver"],
+            &["ntdll.so", "winevulkan.so"],
+            &["lib/wine/i386-windows"],
+        );
         let rt = WineRuntime::detect("w", t.path()).unwrap();
         assert_eq!(rt.layout, RuntimeLayout::Wow64);
         assert!(rt.has_vulkan && !rt.has_d3dmetal && !rt.has_winemetal);
@@ -360,8 +407,15 @@ mod tests {
     #[test]
     fn detects_gptk_style_legacy64_with_d3dmetal_inside_app_bundle() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("Game Porting Toolkit.app/Contents/Resources/wine");
-        fake_runtime(&root, &["wine64", "wine64-preloader", "wineserver"], &["ntdll.so", "d3d11.so"], &["lib/external/D3DMetal.framework"]);
+        let root = t
+            .path()
+            .join("Game Porting Toolkit.app/Contents/Resources/wine");
+        fake_runtime(
+            &root,
+            &["wine64", "wine64-preloader", "wineserver"],
+            &["ntdll.so", "d3d11.so"],
+            &["lib/external/D3DMetal.framework"],
+        );
         let rt = WineRuntime::detect("gptk", &t.path().join("Game Porting Toolkit.app")).unwrap();
         assert_eq!(rt.root, root);
         assert_eq!(rt.layout, RuntimeLayout::Legacy64);
@@ -372,7 +426,12 @@ mod tests {
     #[test]
     fn detects_classic_multilib() {
         let t = tempfile::tempdir().unwrap();
-        fake_runtime(t.path(), &["wine", "wine64", "wineserver"], &["wined3d.so"], &["lib/wine/i386-unix"]);
+        fake_runtime(
+            t.path(),
+            &["wine", "wine64", "wineserver"],
+            &["wined3d.so"],
+            &["lib/wine/i386-unix"],
+        );
         let rt = WineRuntime::detect("c", t.path()).unwrap();
         assert_eq!(rt.layout, RuntimeLayout::Classic);
         assert!(rt.has_wined3d);
@@ -382,7 +441,9 @@ mod tests {
     fn rejects_non_runtimes_and_crossover() {
         let t = tempfile::tempdir().unwrap();
         assert!(WineRuntime::detect("x", t.path()).is_err());
-        let co = t.path().join("CrossOver.app/Contents/SharedSupport/CrossOver");
+        let co = t
+            .path()
+            .join("CrossOver.app/Contents/SharedSupport/CrossOver");
         fake_runtime(&co, &["wine", "wineserver"], &[], &[]);
         let err = WineRuntime::detect("co", &co).unwrap_err().to_string();
         assert!(err.contains("CrossOver"), "{err}");
@@ -407,8 +468,13 @@ mod tests {
         let dxvk = t.path().join("dxvk");
         fs::create_dir_all(dxvk.join("x64")).unwrap();
         reg.add_component("dxvk", &dxvk).unwrap();
-        assert_eq!(reg.component("dxvk").unwrap().dir64(), Some(dxvk.join("x64")));
-        assert!(reg.add_component("empty", t.path().join("nothing").as_path()).is_err());
+        assert_eq!(
+            reg.component("dxvk").unwrap().dir64(),
+            Some(dxvk.join("x64"))
+        );
+        assert!(reg
+            .add_component("empty", t.path().join("nothing").as_path())
+            .is_err());
         assert!(reg.remove("mine"));
         assert!(matches!(reg.get("mine"), Err(Error::RuntimeNotFound(_))));
     }

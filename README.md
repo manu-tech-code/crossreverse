@@ -1,70 +1,125 @@
-# crossreverse
+# CrossReverse
 
-A CrossOver-style Windows app runner for macOS, built on upstream Wine.
+A CrossOver-style app for running Windows software on macOS, built on
+upstream Wine.
 
-crossreverse adopts the *architecture* of CodeWeavers' CrossOver: bottles,
-templates, a single launcher, per-bottle graphics back ends, upgrade on
-launch. It contains no CodeWeavers code, art or data. Licensing and DRM are
-out of scope.
+CrossReverse adopts the *architecture* of CodeWeavers' CrossOver:
+bottles, templates, a single launcher, per-bottle graphics back ends,
+upgrade on launch, Start Menu → Mac launchers, install recipes,
+compatibility rules and hook scripts. It contains no CodeWeavers code,
+art or data. Licensing and DRM are out of scope.
 
 * [docs/crossover-architecture.md](docs/crossover-architecture.md): how CrossOver 26.3 is put together, with the evidence for each claim
-* [docs/gap-analysis.md](docs/gap-analysis.md): what crossreverse has and what it still needs
-* [docs/adoption-plan.md](docs/adoption-plan.md): the phased plan (phase 1 is done)
+* [docs/gap-analysis.md](docs/gap-analysis.md): how each CrossOver component maps onto CrossReverse
+* [docs/adoption-plan.md](docs/adoption-plan.md): the phased plan (all phases built)
 
-## Layout
+## What's in the box
 
-```
-crates/crossreverse-core   library: config, bottles, store, runtimes, graphics, lock, templates, launcher
-crates/crossreverse-cli    `crossreverse` binary
-scripts/smoke-gptk.sh      live test against a real Wine runtime
-```
-
-| CrossOver | crossreverse |
+| Part | Where |
 |---|---|
-| `bin/wine` Perl launcher | `Launcher::prepare` / `execute` |
-| `cxbottle --create --template` | `crossreverse bottle create --template` |
-| `cxbottle.conf` | `bottle.conf` (`[Bottle]`, `[EnvironmentVariables]`, `[DllOverrides]`, `[BackendFiles]`) |
-| `~/Library/Application Support/CrossOver/Bottles`, `default` symlink, `system.reg` marker | `~/Library/Application Support/crossreverse/Bottles`, same conventions |
-| `CX_GRAPHICS_BACKEND` + patched `cxcompatdb.so` | `CR_GRAPHICS_BACKEND`, resolved by the launcher into DLL links + overrides |
-| `[Bottle] Timestamp` vs `BuildTimestamp` → template `setup --upgrade` | `RuntimeStamp` vs runtime stamp → `wineboot -u` |
-| one bundled Wine | pluggable runtimes (GPTK, Wine Stable/Devel/Staging, any build) |
+| Core engine (Rust library) | `crates/crossreverse-core` |
+| `crossreverse` command-line tool | `crates/crossreverse-cli` |
+| CrossReverse desktop app (egui) | `crates/crossreverse-gui` |
+| Built-in install recipes | `crates/crossreverse-core/recipes/*.toml` |
+| App bundle, icon, signing | `scripts/bundle.sh`, `packaging/` |
+| Live test against real Wine | `scripts/smoke-gptk.sh` |
 
-## Quick start
+### How it maps to CrossOver
+
+| CrossOver | CrossReverse |
+|---|---|
+| `bin/wine` Perl launcher | `Launcher::prepare` / `execute` (one launch path for CLI, GUI and launchers) |
+| `cxbottle --create --template` | `crossreverse bottle create --template` |
+| `cxbottle.conf` | `bottle.conf` (`[Bottle]`, `[EnvironmentVariables]`, `[DllOverrides]`, `[BackendFiles]`, `[Recipes]`) |
+| `~/Library/Application Support/CrossOver/Bottles`, `default` symlink, `system.reg` marker | `~/Library/Application Support/crossreverse/Bottles`, same conventions |
+| `CX_GRAPHICS_BACKEND` + patched `cxcompatdb.so` | `CR_GRAPHICS_BACKEND`, resolved by the launcher into DLL links + overrides (wined3d, DXVK, DXMT, D3DMetal) |
+| `cxcompatdb` per-app hacks | TOML compat rules (exe/Steam id → env, DLL overrides, back end, exe/arg rewrites) |
+| `[Bottle] Timestamp` vs `BuildTimestamp` → template upgrade | `RuntimeStamp` vs runtime → `wineboot -u` |
+| `cxmenu` → `cxmenu_macosx.plist` → "Menu Helper" launcher apps | Start Menu scan → `desktopdata/menus.json` → AppleScript launcher apps with the program's icon |
+| `cxassoc` | registry associations → launcher document types |
+| CrossTie / C4P recipes + `cxaiengine` | TOML recipes + install engine (dependencies, downloads with SHA-256, registry, winver, shortcuts) |
+| `scripts.d/NN.name` hooks | same convention (`create`, `upgrade`, `install`, `pre-delete`) |
+| `.cxarchive` | `.crbottle` archive / restore, APFS-clone copy |
+| Rosetta installation sheet | `crossreverse doctor` / Runtimes view, which shows the exact command |
+| Sparkle updates | JSON update feed (`crossreverse update`) |
+| one bundled Wine | pluggable runtimes: Game Porting Toolkit, Wine Stable/Devel/Staging, any build (`runtime add` / `runtime install`) |
+
+## Build
 
 ```bash
 cargo build --release
 ```
 
 ```bash
-target/release/crossreverse runtime list
+scripts/bundle.sh
+```
+
+`bundle.sh` produces `dist/CrossReverse.app`, which contains the GUI and the
+CLI, and a zip. It signs ad hoc unless you set `CODESIGN_IDENTITY`; set
+`NOTARY_PROFILE` too to notarise. `UNIVERSAL=1` builds arm64 + x86_64.
+
+## You need a Wine runtime
+
+Wine for macOS is x86_64 and runs under Rosetta 2 on Apple silicon. Any of
+these works:
+
+* Apple's **Game Porting Toolkit**, found automatically in `/Applications`.
+  It brings **D3DMetal** (DirectX 11/12 → Metal). D3DMetal can't be
+  redistributed, so CrossReverse only uses an install you already have.
+* A Wine Stable/Devel/Staging app in `/Applications`, found automatically.
+* Any other build: `crossreverse runtime add NAME PATH`, or let
+  `crossreverse runtime install NAME URL|ARCHIVE` download and unpack it.
+
+`crossreverse doctor` checks Rosetta, runtimes, D3DMetal, components and
+bottles, and prints a fix for anything missing.
+
+## Using it
+
+From the app: create a bottle with **+**, install from **Install** (or drop
+a `setup.exe` on the window), then open programs from the bottle's launcher
+grid, from `~/Applications/crossreverse/<bottle>/`, Launchpad or Spotlight.
+
+From the terminal:
+
+```bash
+crossreverse install steam
 ```
 
 ```bash
-target/release/crossreverse bottle create Games --template win10_64 --dll "mscoree,mshtml="
+crossreverse install --installer ~/Downloads/Setup.exe --new-bottle "My App"
 ```
 
 ```bash
-target/release/crossreverse run --bottle Games "C:\\Program Files\\App\\app.exe"
+crossreverse run --bottle "My App" "C:\\Program Files\\App\\app.exe"
 ```
 
-The first bottle you create becomes the default, so `--bottle` can be left
-out after that. Other useful commands:
+Other commands (see `crossreverse --help`):
 
-* `crossreverse bottle list | info | rename | delete --yes | default NAME`
-* `crossreverse bottle set NAME graphics dxvk|dxmt|d3dmetal|wined3d|auto`
-* `crossreverse bottle set NAME sync msync|esync|none`
-* `crossreverse bottle env-var NAME KEY=VALUE`
-* `crossreverse bottle dll NAME d3d11=n,b`
-* `crossreverse component add dxvk ~/Downloads/dxvk-macOS` (DXVK/DXMT release folders)
-* `crossreverse start file.docx`, `crossreverse shell`, `crossreverse quit [--wait]`
-* `crossreverse env` and `crossreverse run --dry-run …` show exactly what would run
+* Bottles: `bottle list | create | info | rename | copy | archive | restore | delete --yes | default`
+* Settings: `bottle set NAME graphics auto|wined3d|dxvk|dxmt|d3dmetal`, `bottle set NAME sync msync|esync|none`, `bottle env-var`, `bottle dll`
+* Launchers: `bottle sync`, `bottle menus`, `bottle launcher NAME EXE`
+* Recipes: `recipes list | search | show`, `install ID|FILE.toml`
+* Compat rules: `compat list | check` (your rules go in `compat.d/*.toml`)
+* Runtimes: `runtime list | add | install | uninstall | default`, `component add | install` (DXVK/DXMT)
+* Running: `start DOC`, `shell`, `quit [--wait]`, `env`, `run --dry-run`
+* Other: `doctor`, `update check | download | feed URL`
 
-Graphics back ends: `auto` uses the runtime's built-in layer (D3DMetal on
-GPTK, wined3d elsewhere). DXVK needs `winevulkan` in the runtime; DXMT needs
-`winemetal.so` installed into the runtime. If a back end can't be used, the
-launcher warns and falls back, as CrossOver does.
+## Data folder
 
-`bottle delete` moves the bottle to the Trash rather than deleting it.
+`~/Library/Application Support/crossreverse/`, or `$CROSSREVERSE_HOME` if set:
+
+```
+crossreverse.conf   defaults (runtime, template), paths, update feed
+runtimes.conf       registered runtimes and components
+Bottles/<name>/     one Wine prefix per bottle + bottle.conf, compat.toml, desktopdata/
+Runtimes/ Components/ Cache/   things CrossReverse downloaded
+recipes/*.toml      your own recipes (override built-ins by id)
+compat.d/*.toml     your compatibility rules
+scripts.d/NN.name   hook scripts
+```
+
+Launcher apps go in `~/Applications/crossreverse/<bottle>/`. Deleting a
+bottle moves it to the Trash and removes its launchers.
 
 ## Tests
 
@@ -77,5 +132,14 @@ scripts/smoke-gptk.sh
 ```
 
 `cargo test` runs the unit tests plus end-to-end CLI tests against a fake
-Wine. The smoke script creates a real bottle with Apple's Game Porting
-Toolkit Wine in a temporary data directory.
+Wine. The smoke script creates a real bottle with the Game Porting Toolkit
+Wine in a temporary data folder. For the GUI, `CROSSREVERSE_GUI_SCREENSHOT=out.png`
+saves one frame and quits. `CROSSREVERSE_GUI_VIEW`, `CROSSREVERSE_GUI_RECIPE`
+and `CROSSREVERSE_GUI_CREATE` preselect a view or recipe, or create a bottle,
+for that shot.
+
+## Licences
+
+CrossReverse's own code is MIT OR Apache-2.0. It drives Wine (LGPL) and,
+when you add them, DXVK (zlib), MoltenVK (Apache-2.0) and DXMT. It uses
+Apple's D3DMetal only from your own Game Porting Toolkit install.

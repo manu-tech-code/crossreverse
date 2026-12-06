@@ -1,0 +1,11 @@
+id = "notepadplusplus"
+name = "Notepad++"
+category = "Productivity"
+description = "Free source code and text editor."
+homepage = "https://notepad-plus-plus.org"
+template = "win10_64"
+
+[installer]
+url = "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.4/npp.8.7.4.Installer.x64.exe"
+file_name = "npp.8.7.4.Installer.x64.exe"
+args = ["/S"]

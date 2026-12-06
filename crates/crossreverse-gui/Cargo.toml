@@ -1,0 +1,16 @@
+[package]
+name = "crossreverse-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop app for crossreverse"
+
+[[bin]]
+name = "crossreverse-gui"
+path = "src/main.rs"
+
+[dependencies]
+crossreverse-core = { path = "../crossreverse-core" }
+eframe = "0.38.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rfd = "0.18.0"

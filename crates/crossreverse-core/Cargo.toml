@@ -8,6 +8,10 @@ description = "Bottle, runtime and launcher engine for crossreverse"
 [dependencies]
 thiserror.workspace = true
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

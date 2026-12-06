@@ -27,7 +27,12 @@ impl BottleLock {
 
     fn lock(bottle_dir: &Path, op: libc::c_int) -> Result<Option<Self>> {
         let path = bottle_dir.join(LOCK_FILE);
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path).at(&path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .at(&path)?;
         // SAFETY: flock on a valid, owned file descriptor.
         let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
         if rc == 0 {

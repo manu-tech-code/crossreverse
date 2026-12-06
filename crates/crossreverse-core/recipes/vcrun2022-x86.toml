@@ -1,0 +1,13 @@
+id = "vcrun2022-x86"
+name = "Microsoft Visual C++ 2015-2022 Redistributable (x86)"
+category = "Runtimes"
+component = true
+description = "C/C++ runtime libraries needed by many 32-bit programs."
+homepage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
+notes = "Downloaded from Microsoft's permanent link. No checksum is pinned because the file is updated in place."
+
+[installer]
+url = "https://aka.ms/vs/17/release/vc_redist.x86.exe"
+file_name = "vc_redist.x86.exe"
+args = ["/install", "/quiet", "/norestart"]
+ok_exit_codes = [0, 3010, 1638]

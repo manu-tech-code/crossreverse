@@ -35,7 +35,12 @@ impl BottleStore {
     }
 
     pub fn validate_name(name: &str) -> Result<()> {
-        let bad = |reason| Err(Error::InvalidBottleName { name: name.to_string(), reason });
+        let bad = |reason| {
+            Err(Error::InvalidBottleName {
+                name: name.to_string(),
+                reason,
+            })
+        };
         if name.is_empty() {
             return bad("empty");
         }
@@ -61,7 +66,12 @@ impl BottleStore {
             let entries = match fs::read_dir(root) {
                 Ok(e) => e,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::Io { path: root.clone(), source: e }),
+                Err(e) => {
+                    return Err(Error::Io {
+                        path: root.clone(),
+                        source: e,
+                    })
+                }
             };
             for entry in entries {
                 let entry = entry.at(root)?;
@@ -80,7 +90,10 @@ impl BottleStore {
     }
 
     fn locate(&self, name: &str) -> Option<PathBuf> {
-        self.roots.iter().map(|r| r.join(name)).find(|p| p.join(BOTTLE_MARKER).is_file())
+        self.roots
+            .iter()
+            .map(|r| r.join(name))
+            .find(|p| p.join(BOTTLE_MARKER).is_file())
     }
 
     /// Opens a bottle by name; `"default"` (or `None`) follows the default link.
@@ -90,12 +103,16 @@ impl BottleStore {
             Some(n) if n == DEFAULT_LINK => self.default_name()?.ok_or(Error::NoDefaultBottle)?,
             Some(n) => n.to_string(),
         };
-        let path = self.locate(&name).ok_or_else(|| Error::BottleNotFound(name.clone()))?;
+        let path = self
+            .locate(&name)
+            .ok_or_else(|| Error::BottleNotFound(name.clone()))?;
         Bottle::open(&name, &path)
     }
 
     pub fn exists(&self, name: &str) -> bool {
-        self.roots.iter().any(|r| fs::symlink_metadata(r.join(name)).is_ok())
+        self.roots
+            .iter()
+            .any(|r| fs::symlink_metadata(r.join(name)).is_ok())
     }
 
     /// Creates the empty directory for a new bottle in the primary root.
@@ -139,13 +156,18 @@ impl BottleStore {
         match fs::remove_file(&link) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Io { path: link, source: e }),
+            Err(e) => Err(Error::Io {
+                path: link,
+                source: e,
+            }),
         }
     }
 
     pub fn rename(&self, old: &str, new: &str) -> Result<PathBuf> {
         Self::validate_name(new)?;
-        let from = self.locate(old).ok_or_else(|| Error::BottleNotFound(old.to_string()))?;
+        let from = self
+            .locate(old)
+            .ok_or_else(|| Error::BottleNotFound(old.to_string()))?;
         if self.exists(new) {
             return Err(Error::BottleExists(new.to_string()));
         }
@@ -161,7 +183,9 @@ impl BottleStore {
     /// Moves the bottle to `trash_dir` (normally `~/.Trash`) instead of
     /// deleting it, so a mistaken delete can be undone from Finder.
     pub fn trash(&self, name: &str, trash_dir: &Path) -> Result<PathBuf> {
-        let from = self.locate(name).ok_or_else(|| Error::BottleNotFound(name.to_string()))?;
+        let from = self
+            .locate(name)
+            .ok_or_else(|| Error::BottleNotFound(name.to_string()))?;
         let was_default = self.default_name()?.as_deref() == Some(name);
         fs::create_dir_all(trash_dir).at(trash_dir)?;
         let mut dest = trash_dir.join(format!("{name} (crossreverse bottle)"));
@@ -175,6 +199,129 @@ impl BottleStore {
             self.clear_default()?;
         }
         Ok(dest)
+    }
+}
+
+impl BottleStore {
+    /// Packs a bottle into a `.crbottle` (gzip tar) archive, like CrossOver's
+    /// `.cxarchive`. The lock file and wineserver socket dir are left out.
+    pub fn archive(&self, name: &str, dest: &Path) -> Result<()> {
+        let from = self
+            .locate(name)
+            .ok_or_else(|| Error::BottleNotFound(name.to_string()))?;
+        let parent = from.parent().expect("bottle has a parent");
+        let st = std::process::Command::new("/usr/bin/tar")
+            .args(["-czf"])
+            .arg(dest)
+            .args([
+                "--exclude",
+                "*/.crossreverse.lock",
+                "--exclude",
+                "*/.wineserver",
+                "--exclude",
+                "*/desktopdata/launchers.json",
+            ])
+            .arg("-C")
+            .arg(parent)
+            .arg(name)
+            .output()
+            .at("/usr/bin/tar")?;
+        if !st.status.success() {
+            return Err(Error::CommandFailed {
+                command: "tar -czf".into(),
+                status: String::from_utf8_lossy(&st.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Unpacks an archive made by [`archive`](Self::archive) as `name` (or
+    /// the archived name). The restored bottle gets a fresh BottleID.
+    pub fn restore(&self, archive: &Path, name: Option<&str>) -> Result<Bottle> {
+        let root = self.primary_root();
+        fs::create_dir_all(root).at(root)?;
+        let staging = root.join(format!(".restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir_all(&staging).at(&staging)?;
+        let result = (|| {
+            let st = std::process::Command::new("/usr/bin/tar")
+                .arg("-xzf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&staging)
+                .output()
+                .at("/usr/bin/tar")?;
+            if !st.status.success() {
+                return Err(Error::CommandFailed {
+                    command: "tar -xzf".into(),
+                    status: String::from_utf8_lossy(&st.stderr).trim().to_string(),
+                });
+            }
+            let top = fs::read_dir(&staging)
+                .at(&staging)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.join(BOTTLE_MARKER).is_file())
+                .ok_or_else(|| {
+                    Error::Unsupported(format!("{} does not contain a bottle", archive.display()))
+                })?;
+            let original = top.file_name().unwrap().to_string_lossy().into_owned();
+            let new_name = name.unwrap_or(&original).to_string();
+            Self::validate_name(&new_name)?;
+            if self.exists(&new_name) {
+                return Err(Error::BottleExists(new_name));
+            }
+            let dest = root.join(&new_name);
+            fs::rename(&top, &dest).at(&top)?;
+            let mut b = Bottle::open(&new_name, &dest)?;
+            b.set_bottle_value("BottleID", &crate::launcher::new_bottle_id_now());
+            b.save()?;
+            Ok(b)
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        result
+    }
+
+    /// Copies a bottle (APFS clone when possible) under a new name with a
+    /// fresh BottleID and no launchers.
+    pub fn copy(&self, from_name: &str, to_name: &str) -> Result<Bottle> {
+        Self::validate_name(to_name)?;
+        let from = self
+            .locate(from_name)
+            .ok_or_else(|| Error::BottleNotFound(from_name.to_string()))?;
+        if self.exists(to_name) {
+            return Err(Error::BottleExists(to_name.to_string()));
+        }
+        let dest = from.parent().expect("bottle has a parent").join(to_name);
+        let cloned = std::process::Command::new("/bin/cp")
+            .arg("-cR")
+            .arg(&from)
+            .arg(&dest)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !cloned {
+            let _ = fs::remove_dir_all(&dest);
+            let st = std::process::Command::new("/bin/cp")
+                .arg("-R")
+                .arg(&from)
+                .arg(&dest)
+                .output()
+                .at("/bin/cp")?;
+            if !st.status.success() {
+                let _ = fs::remove_dir_all(&dest);
+                return Err(Error::CommandFailed {
+                    command: "cp -R".into(),
+                    status: String::from_utf8_lossy(&st.stderr).trim().to_string(),
+                });
+            }
+        }
+        let _ = fs::remove_file(dest.join(crate::lock::LOCK_FILE));
+        let _ = fs::remove_file(dest.join("desktopdata/launchers.json"));
+        let mut b = Bottle::open(to_name, &dest)?;
+        b.set_bottle_value("BottleID", &crate::launcher::new_bottle_id_now());
+        b.save()?;
+        Ok(b)
     }
 }
 
@@ -202,8 +349,14 @@ mod tests {
         store.set_default("Steam").unwrap();
         assert_eq!(store.open(None).unwrap().name, "Steam");
         assert_eq!(store.open(Some("default")).unwrap().name, "Steam");
-        assert!(matches!(store.open(Some("nope")), Err(Error::BottleNotFound(_))));
-        assert!(matches!(store.create_dir("Steam"), Err(Error::BottleExists(_))));
+        assert!(matches!(
+            store.open(Some("nope")),
+            Err(Error::BottleNotFound(_))
+        ));
+        assert!(matches!(
+            store.create_dir("Steam"),
+            Err(Error::BottleExists(_))
+        ));
         // The default link itself is not listed as a bottle.
         assert_eq!(store.list().unwrap().len(), 2);
     }
@@ -231,6 +384,46 @@ mod tests {
         make(&store, "b");
         let dest2 = store.trash("b", &trash).unwrap();
         assert_ne!(dest, dest2);
+    }
+
+    #[test]
+    fn archive_restore_and_copy_get_new_ids() {
+        let t = tempfile::tempdir().unwrap();
+        let store = BottleStore::new(vec![t.path().join("Bottles")]);
+        make(&store, "src");
+        let mut b = store.open(Some("src")).unwrap();
+        b.set_bottle_value("BottleID", "orig");
+        b.save().unwrap();
+        fs::create_dir_all(b.drive_c().join("Games")).unwrap();
+        fs::write(b.drive_c().join("Games/save.dat"), "x").unwrap();
+        fs::write(b.path.join(crate::lock::LOCK_FILE), "").unwrap();
+
+        let arc = t.path().join("src.crbottle");
+        store.archive("src", &arc).unwrap();
+        let r = store.restore(&arc, Some("restored")).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.drive_c().join("Games/save.dat")).unwrap(),
+            "x"
+        );
+        assert_ne!(r.bottle_id(), Some("orig"));
+        assert!(!r.path.join(crate::lock::LOCK_FILE).exists());
+        assert!(matches!(
+            store.restore(&arc, Some("restored")),
+            Err(Error::BottleExists(_))
+        ));
+        assert!(!t.path().join("Bottles").read_dir().unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".restore")));
+
+        let c = store.copy("src", "copy").unwrap();
+        assert_eq!(
+            fs::read_to_string(c.drive_c().join("Games/save.dat")).unwrap(),
+            "x"
+        );
+        assert_ne!(c.bottle_id(), Some("orig"));
+        assert_eq!(store.list().unwrap().len(), 3);
     }
 
     #[test]

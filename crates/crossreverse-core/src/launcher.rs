@@ -15,6 +15,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bottle::{Bottle, WineArch, BOTTLE_MARKER, SECTION_BOTTLE};
+use crate::compat::{CompatRule, RuleSet};
 use crate::error::{Error, IoContext, Result};
 use crate::graphics::{self, BackendPlan, GraphicsBackend, ACTIVE_BACKEND_VAR, BACKEND_VAR};
 use crate::lock::BottleLock;
@@ -57,11 +58,15 @@ pub struct LaunchOptions {
     pub no_upgrade: bool,
     /// Override the runtime for this launch only.
     pub runtime: Option<String>,
+    /// Start in its own process group and return without waiting
+    /// (used by launcher apps so the applet can quit).
+    pub detach: bool,
 }
 
 /// Default `WINEDEBUG` when a log file is requested; matches the channels
 /// CrossOver enables for its "debug log" option.
-pub const LOG_DEBUG_CHANNELS: &str = "+timestamp,+pid,+seh,+unwind,+process,+module,+loaddll,+threadname";
+pub const LOG_DEBUG_CHANNELS: &str =
+    "+timestamp,+pid,+seh,+unwind,+process,+module,+loaddll,+threadname";
 
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
@@ -77,7 +82,10 @@ pub struct PreparedLaunch {
     pub argv: Vec<OsString>,
     pub workdir: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
+    pub detach: bool,
     pub needs_upgrade: bool,
+    /// Id of the compatibility rule applied, if any.
+    pub compat_rule: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -88,25 +96,77 @@ pub struct Launcher<'a> {
 }
 
 impl<'a> Launcher<'a> {
-    pub fn new(settings: &'a Settings, store: &'a BottleStore, runtimes: &'a RuntimeRegistry) -> Self {
-        Launcher { settings, store, runtimes }
+    pub fn new(
+        settings: &'a Settings,
+        store: &'a BottleStore,
+        runtimes: &'a RuntimeRegistry,
+    ) -> Self {
+        Launcher {
+            settings,
+            store,
+            runtimes,
+        }
     }
 
     fn runtime_for(&self, bottle: &Bottle, override_name: Option<&str>) -> Result<WineRuntime> {
-        self.runtimes.resolve(override_name.or(bottle.runtime_name()), self.settings.default_runtime())
+        self.runtimes.resolve(
+            override_name.or(bottle.runtime_name()),
+            self.settings.default_runtime(),
+        )
     }
 
     /// Builds the full launch description without side effects.
-    pub fn prepare(&self, bottle_name: Option<&str>, mode: RunMode, opts: &LaunchOptions) -> Result<PreparedLaunch> {
+    pub fn prepare(
+        &self,
+        bottle_name: Option<&str>,
+        mode: RunMode,
+        opts: &LaunchOptions,
+    ) -> Result<PreparedLaunch> {
         let bottle = self.store.open(bottle_name)?;
         let runtime = self.runtime_for(&bottle, opts.runtime.as_deref())?;
         let mut warnings = Vec::new();
         let win64 = bottle.arch() == WineArch::Win64;
 
+        // Per-app compatibility rule (CrossOver: cxcompatdb).
+        let mut mode = mode;
+        let rules = RuleSet::load(&bottle.path, &self.settings.user_dir, &mut warnings);
+        let rule: Option<CompatRule> = match &mode {
+            RunMode::Exe { program, args } => rules.find(program, args).cloned(),
+            RunMode::Start { document } if document.to_ascii_lowercase().ends_with(".lnk") => {
+                fs::read(document)
+                    .ok()
+                    .and_then(|d| crate::lnk::parse(&d))
+                    .and_then(|l| l.target)
+                    .and_then(|t| rules.find(&t, &[]).cloned())
+            }
+            _ => None,
+        };
+        if let (Some(r), RunMode::Exe { program, args }) = (&rule, &mut mode) {
+            if let Some(rep) = &r.replace_exe {
+                if let Some(i) = program
+                    .to_ascii_lowercase()
+                    .find(&rep.substring.to_ascii_lowercase())
+                {
+                    program.replace_range(i..i + rep.substring.len(), &rep.replacement);
+                }
+            }
+            args.extend(r.append_args.iter().cloned());
+        }
+
         // Graphics backend: requested → resolved, falling back to the runtime
         // default with a warning (CrossOver logs "%s was set as the graphics
         // backend but it is unusable" and does the same).
-        let requested = bottle.graphics_backend()?;
+        let bottle_backend = bottle.graphics_backend()?;
+        let rule_backend = rule.as_ref().and_then(|r| r.graphics_backend());
+        let requested = match (
+            bottle_backend,
+            rule_backend,
+            rule.as_ref().is_some_and(|r| r.force_graphics),
+        ) {
+            (_, Some(rb), true) => Some(rb),
+            (None, Some(rb), false) => Some(rb),
+            (b, _, _) => b,
+        };
         let component = |n: &str| self.runtimes.component(n);
         let default = graphics::default_backend(&runtime);
         let plan = match requested {
@@ -122,7 +182,12 @@ impl<'a> Launcher<'a> {
 
         let host = |n: &str| std::env::var(n).ok();
         let bottle_env = bottle.environment(host);
-        let bottle_val = |k: &str| bottle_env.iter().find(|(bk, _)| bk == k).map(|(_, v)| v.clone());
+        let bottle_val = |k: &str| {
+            bottle_env
+                .iter()
+                .find(|(bk, _)| bk == k)
+                .map(|(_, v)| v.clone())
+        };
 
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         let mut env_remove: Vec<String> = vec!["PYTHONPATH".into(), "WINEDLLPATH".into()];
@@ -130,12 +195,29 @@ impl<'a> Launcher<'a> {
         for (k, v) in &bottle_env {
             env.insert(k.clone(), v.clone());
         }
+        if let Some(r) = &rule {
+            for (k, v) in &r.env {
+                env.insert(k.clone(), v.clone());
+            }
+        }
         // 2. Computed environment.
-        env.insert("WINEPREFIX".into(), bottle.path.to_string_lossy().into_owned());
-        env.insert("WINELOADER".into(), runtime.wine.to_string_lossy().into_owned());
-        env.insert("WINESERVER".into(), runtime.wineserver.to_string_lossy().into_owned());
+        env.insert(
+            "WINEPREFIX".into(),
+            bottle.path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "WINELOADER".into(),
+            runtime.wine.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "WINESERVER".into(),
+            runtime.wineserver.to_string_lossy().into_owned(),
+        );
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
-        env.insert("PATH".into(), format!("{}:{}", runtime.bin_dir().display(), path));
+        env.insert(
+            "PATH".into(),
+            format!("{}:{}", runtime.bin_dir().display(), path),
+        );
         env.insert("CR_BOTTLE".into(), bottle.name.clone());
         env.insert("CR_RUNTIME".into(), runtime.name.clone());
         match requested {
@@ -160,12 +242,23 @@ impl<'a> Launcher<'a> {
             .debug
             .clone()
             .or_else(|| bottle_val("WINEDEBUG"))
-            .unwrap_or_else(|| if opts.log_file.is_some() { LOG_DEBUG_CHANNELS.into() } else { "-all".into() });
+            .unwrap_or_else(|| {
+                if opts.log_file.is_some() {
+                    LOG_DEBUG_CHANNELS.into()
+                } else {
+                    "-all".into()
+                }
+            });
         env.insert("WINEDEBUG".into(), debug);
         let overrides = merge_dll_overrides(&[
             plan.overrides.clone(),
             bottle.dll_overrides(),
             parse_dll_overrides(&bottle_val("WINEDLLOVERRIDES").unwrap_or_default()),
+            parse_dll_overrides(
+                rule.as_ref()
+                    .and_then(|r| r.dll_overrides.as_deref())
+                    .unwrap_or(""),
+            ),
             parse_dll_overrides(opts.dll_overrides.as_deref().unwrap_or("")),
         ]);
         if overrides.is_empty() {
@@ -179,8 +272,14 @@ impl<'a> Launcher<'a> {
             // Keep winemenubuilder's XDG output inside the bottle; phase 2
             // turns it into launchers.
             let xdg = bottle.desktopdata().join("xdg");
-            env.insert("XDG_DATA_HOME".into(), xdg.join("data").to_string_lossy().into_owned());
-            env.insert("XDG_CONFIG_HOME".into(), xdg.join("config").to_string_lossy().into_owned());
+            env.insert(
+                "XDG_DATA_HOME".into(),
+                xdg.join("data").to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "XDG_CONFIG_HOME".into(),
+                xdg.join("config").to_string_lossy().into_owned(),
+            );
         }
         for (k, v) in &opts.extra_env {
             env.insert(k.clone(), v.clone());
@@ -188,7 +287,8 @@ impl<'a> Launcher<'a> {
         env_remove.retain(|k| !env.contains_key(k));
 
         let argv = build_argv(&runtime, &mode);
-        let needs_upgrade = !opts.no_upgrade && bottle.runtime_stamp() != Some(runtime.stamp().as_str());
+        let needs_upgrade =
+            !opts.no_upgrade && bottle.runtime_stamp() != Some(runtime.stamp().as_str());
         Ok(PreparedLaunch {
             bottle,
             runtime,
@@ -200,7 +300,9 @@ impl<'a> Launcher<'a> {
             argv,
             workdir: opts.workdir.clone(),
             log_file: opts.log_file.clone(),
+            detach: opts.detach,
             needs_upgrade,
+            compat_rule: rule.map(|r| r.id),
             warnings,
         })
     }
@@ -215,20 +317,44 @@ impl<'a> Launcher<'a> {
                 // CrossOver re-runs its template "setup --upgrade" when the
                 // product build changes; for upstream Wine that is wineboot -u.
                 let mut up = p.clone();
-                up.argv = vec![p.runtime.wine.clone().into(), "wineboot".into(), "-u".into()];
+                up.argv = vec![
+                    p.runtime.wine.clone().into(),
+                    "wineboot".into(),
+                    "-u".into(),
+                ];
                 run_checked(&up, "wineboot -u")?;
                 wait_wineserver(&p)?;
-                p.bottle.set_bottle_value("RuntimeStamp", &p.runtime.stamp());
+                p.bottle
+                    .set_bottle_value("RuntimeStamp", &p.runtime.stamp());
                 p.bottle.set_bottle_value("Runtime", &p.runtime.name);
                 dirty = true;
+                log_hook_problems(
+                    &p.bottle,
+                    crate::hooks::run(
+                        &self.settings.user_dir,
+                        &p.bottle.path,
+                        &p.bottle.name,
+                        "upgrade",
+                        &[],
+                    ),
+                );
             }
-            let links = if p.plan.links.is_empty() { None } else { Some(&p.plan) };
+            let links = if p.plan.links.is_empty() {
+                None
+            } else {
+                Some(&p.plan)
+            };
             dirty |= p.bottle.apply_backend_links(links)?;
             if dirty {
                 p.bottle.save()?;
             }
         }
-        spawn(&p)?.wait().at(&p.argv[0])
+        let mut child = spawn(&p)?;
+        if p.detach {
+            // Exit status is unknown; report success once started.
+            return Ok(std::os::unix::process::ExitStatusExt::from_raw(0));
+        }
+        child.wait().at(&p.argv[0])
     }
 
     /// Creates and initialises a bottle from `template` (CrossOver:
@@ -242,7 +368,9 @@ impl<'a> Launcher<'a> {
         description: Option<&str>,
         dll_overrides: Option<&str>,
     ) -> Result<Bottle> {
-        let runtime = self.runtimes.resolve(runtime_name, self.settings.default_runtime())?;
+        let runtime = self
+            .runtimes
+            .resolve(runtime_name, self.settings.default_runtime())?;
         if template.arch == WineArch::Win32 && !runtime.supports_win32_prefix() {
             return Err(Error::Unsupported(format!(
                 "runtime '{}' ({}) only supports 64-bit bottles; pick a *_64 template",
@@ -252,8 +380,20 @@ impl<'a> Launcher<'a> {
         }
         let path = self.store.create_dir(name)?;
         let result = self.init_bottle(name, &path, template, &runtime, description, dll_overrides);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&path);
+        match &result {
+            Ok(b) => log_hook_problems(
+                b,
+                crate::hooks::run(
+                    &self.settings.user_dir,
+                    &b.path,
+                    &b.name,
+                    "create",
+                    &[template.id],
+                ),
+            ),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&path);
+            }
         }
         result
     }
@@ -268,13 +408,26 @@ impl<'a> Launcher<'a> {
         dll_overrides: Option<&str>,
     ) -> Result<Bottle> {
         let mut bottle = Bottle::open(name, path)?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        bottle.config.set(SECTION_BOTTLE, "BottleID", &new_bottle_id(now));
-        bottle.config.set(SECTION_BOTTLE, "Created", &now.to_string());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        bottle
+            .config
+            .set(SECTION_BOTTLE, "BottleID", &new_bottle_id(now));
+        bottle
+            .config
+            .set(SECTION_BOTTLE, "Created", &now.to_string());
         bottle.config.set(SECTION_BOTTLE, "Template", template.id);
-        bottle.config.set(SECTION_BOTTLE, "WindowsVersion", template.windows_version);
-        bottle.config.set(SECTION_BOTTLE, "WineArch", template.arch.as_str());
+        bottle
+            .config
+            .set(SECTION_BOTTLE, "WindowsVersion", template.windows_version);
+        bottle
+            .config
+            .set(SECTION_BOTTLE, "WineArch", template.arch.as_str());
         bottle.config.set(SECTION_BOTTLE, "Runtime", &runtime.name);
+        // Keep launchers in sync after programs run (CrossOver MenuMode).
+        bottle.config.set(SECTION_BOTTLE, "MenuMode", "install");
         if let Some(d) = description {
             bottle.config.set(SECTION_BOTTLE, "Description", d);
         }
@@ -282,7 +435,14 @@ impl<'a> Launcher<'a> {
         // Mark the directory as a bottle immediately (wineserver writes the
         // real system.reg late; CrossOver touches it for the same reason).
         let marker = path.join(BOTTLE_MARKER);
-        fs::write(&marker, format!("WINE REGISTRY Version 2\n#arch={}\n", template.arch.as_str())).at(&marker)?;
+        fs::write(
+            &marker,
+            format!(
+                "WINE REGISTRY Version 2\n#arch={}\n",
+                template.arch.as_str()
+            ),
+        )
+        .at(&marker)?;
 
         let _lock = BottleLock::acquire(path)?;
         // Overrides used only while initialising, e.g. "mscoree,mshtml=" to
@@ -293,10 +453,24 @@ impl<'a> Launcher<'a> {
             dll_overrides: dll_overrides.map(str::to_string),
             ..Default::default()
         };
-        let mut p = self.prepare(Some(name), RunMode::Exe { program: "wineboot".into(), args: vec!["--init".into()] }, &opts)?;
-        p.env.insert("WINEARCH".into(), template.arch.as_str().into());
+        let mut p = self.prepare(
+            Some(name),
+            RunMode::Exe {
+                program: "wineboot".into(),
+                args: vec!["--init".into()],
+            },
+            &opts,
+        )?;
+        p.env
+            .insert("WINEARCH".into(), template.arch.as_str().into());
         run_checked(&p, "wineboot --init")?;
-        p.argv = build_argv(runtime, &RunMode::Exe { program: "winecfg".into(), args: vec!["-v".into(), template.windows_version.into()] });
+        p.argv = build_argv(
+            runtime,
+            &RunMode::Exe {
+                program: "winecfg".into(),
+                args: vec!["-v".into(), template.windows_version.into()],
+            },
+        );
         run_checked(&p, "winecfg -v")?;
         wait_wineserver(&p)?;
 
@@ -304,6 +478,24 @@ impl<'a> Launcher<'a> {
         bottle.set_bottle_value("RuntimeStamp", &runtime.stamp());
         bottle.save()?;
         Ok(bottle)
+    }
+}
+
+/// Hook failures never abort; they are appended to desktopdata/hooks.log.
+fn log_hook_problems(bottle: &Bottle, problems: Vec<String>) {
+    if problems.is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all(bottle.desktopdata());
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(bottle.desktopdata().join("hooks.log"))
+    {
+        use std::io::Write;
+        for p in problems {
+            let _ = writeln!(f, "{p}");
+        }
     }
 }
 
@@ -351,9 +543,19 @@ fn command(p: &PreparedLaunch) -> Command {
 fn spawn(p: &PreparedLaunch) -> Result<std::process::Child> {
     let mut c = command(p);
     if let Some(log) = &p.log_file {
-        let f = OpenOptions::new().create(true).append(true).open(log).at(log)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .at(log)?;
         let f2 = f.try_clone().at(log)?;
         c.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+    } else if p.detach {
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    if p.detach {
+        use std::os::unix::process::CommandExt;
+        c.stdin(Stdio::null()).process_group(0);
     }
     c.spawn().at(&p.argv[0])
 }
@@ -363,14 +565,22 @@ fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(Error::CommandFailed { command: what.to_string(), status: status.to_string() })
+        Err(Error::CommandFailed {
+            command: what.to_string(),
+            status: status.to_string(),
+        })
     }
 }
 
 /// Waits for the bottle's wineserver to exit so the registry is flushed.
 fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
     let mut w = p.clone();
-    w.argv = build_argv(&p.runtime, &RunMode::Wineserver { args: vec!["-w".into()] });
+    w.argv = build_argv(
+        &p.runtime,
+        &RunMode::Wineserver {
+            args: vec!["-w".into()],
+        },
+    );
     run_checked(&w, "wineserver -w")
 }
 
@@ -409,7 +619,34 @@ pub fn merge_dll_overrides(layers: &[Vec<(String, String)>]) -> String {
             None => groups.push((mode, vec![dll])),
         }
     }
-    groups.into_iter().map(|(m, dlls)| format!("{}={}", dlls.join(","), m)).collect::<Vec<_>>().join(";")
+    groups
+        .into_iter()
+        .map(|(m, dlls)| format!("{}={}", dlls.join(","), m))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// A fresh bottle id based on the current time.
+pub fn new_bottle_id_now() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    new_bottle_id(now)
+}
+
+/// Path of the `crossreverse` CLI that launchers should call:
+/// `$CROSSREVERSE_CLI`, this executable if it is the CLI, else a
+/// `crossreverse` next to it (the GUI inside the app bundle).
+pub fn cli_executable() -> PathBuf {
+    if let Some(p) = std::env::var_os("CROSSREVERSE_CLI") {
+        return PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crossreverse"));
+    if exe.file_name().is_some_and(|n| n == "crossreverse") {
+        return exe;
+    }
+    exe.with_file_name("crossreverse")
 }
 
 fn new_bottle_id(now: u64) -> String {
@@ -458,7 +695,12 @@ mod tests {
         let store = BottleStore::new(settings.bottle_roots());
         let p = store.create_dir("b").unwrap();
         fs::write(p.join(BOTTLE_MARKER), "").unwrap();
-        Env { _t: t, settings, store, runtimes }
+        Env {
+            _t: t,
+            settings,
+            store,
+            runtimes,
+        }
     }
 
     #[test]
@@ -475,19 +717,35 @@ mod tests {
         let e = setup(&["wined3d.so"], &[]);
         let mut b = e.store.open(Some("b")).unwrap();
         b.config.set(SECTION_ENV, "MY_VAR", "x");
-        b.config.set(SECTION_ENV, "WINEPREFIX", "/should/be/overridden");
+        b.config
+            .set(SECTION_ENV, "WINEPREFIX", "/should/be/overridden");
         b.config.set(SECTION_DLL, "mshtml", "d");
         b.save().unwrap();
         let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
-        let opts = LaunchOptions { dll_overrides: Some("d3d9=n".into()), ..Default::default() };
-        let p = l.prepare(Some("b"), RunMode::Exe { program: "notepad".into(), args: vec!["a.txt".into()] }, &opts).unwrap();
+        let opts = LaunchOptions {
+            dll_overrides: Some("d3d9=n".into()),
+            ..Default::default()
+        };
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Exe {
+                    program: "notepad".into(),
+                    args: vec!["a.txt".into()],
+                },
+                &opts,
+            )
+            .unwrap();
         assert_eq!(p.env["WINEPREFIX"], b.path.to_string_lossy());
         assert_eq!(p.env["MY_VAR"], "x");
         assert_eq!(p.env["WINEDEBUG"], "-all");
         assert_eq!(p.env["ROSETTA_ADVERTISE_AVX"], "1");
         assert_eq!(p.env[ACTIVE_BACKEND_VAR], "wined3d");
         let ov = &p.env["WINEDLLOVERRIDES"];
-        assert!(ov.contains("mshtml=d") && ov.contains("d3d9=n") && ov.contains("d3d11"), "{ov}");
+        assert!(
+            ov.contains("mshtml=d") && ov.contains("d3d9=n") && ov.contains("d3d11"),
+            "{ov}"
+        );
         assert!(p.env["XDG_DATA_HOME"].ends_with("desktopdata/xdg/data"));
         assert!(p.env["PATH"].starts_with(&p.runtime.bin_dir().to_string_lossy().into_owned()));
         assert!(p.env_remove.contains(&"PYTHONPATH".to_string()));
@@ -502,12 +760,23 @@ mod tests {
         b.set_graphics_backend(Some(GraphicsBackend::Dxvk));
         b.save().unwrap();
         let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
-        let p = l.prepare(Some("b"), RunMode::Start { document: "C:\\x.txt".into() }, &LaunchOptions::default()).unwrap();
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Start {
+                    document: "C:\\x.txt".into(),
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap();
         assert_eq!(p.backend, GraphicsBackend::D3DMetal);
         assert_eq!(p.env[BACKEND_VAR], "dxvk");
         assert_eq!(p.env[ACTIVE_BACKEND_VAR], "d3dmetal");
         assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
-        assert_eq!(p.argv[1..], [OsString::from("start"), OsString::from("C:\\x.txt")]);
+        assert_eq!(
+            p.argv[1..],
+            [OsString::from("start"), OsString::from("C:\\x.txt")]
+        );
     }
 
     #[test]
@@ -518,7 +787,14 @@ mod tests {
         b.save().unwrap();
         let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
         let p = l
-            .prepare(Some("b"), RunMode::Unix { program: "env".into(), args: vec![] }, &LaunchOptions::default())
+            .prepare(
+                Some("b"),
+                RunMode::Unix {
+                    program: "env".into(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
             .unwrap();
         assert!(!p.env.contains_key("ROSETTA_ADVERTISE_AVX"));
         assert!(p.env_remove.contains(&"ROSETTA_ADVERTISE_AVX".to_string()));
@@ -530,10 +806,78 @@ mod tests {
     fn logging_turns_on_debug_channels() {
         let e = setup(&["wined3d.so"], &[]);
         let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
-        let opts = LaunchOptions { log_file: Some("/tmp/x.log".into()), ..Default::default() };
-        let p = l.prepare(Some("b"), RunMode::Wineserver { args: vec!["-k".into()] }, &opts).unwrap();
+        let opts = LaunchOptions {
+            log_file: Some("/tmp/x.log".into()),
+            ..Default::default()
+        };
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Wineserver {
+                    args: vec!["-k".into()],
+                },
+                &opts,
+            )
+            .unwrap();
         assert_eq!(p.env["WINEDEBUG"], LOG_DEBUG_CHANNELS);
         assert!(p.argv[0].to_string_lossy().ends_with("bin/wineserver"));
+    }
+
+    #[test]
+    fn compat_rules_rewrite_launches() {
+        let e = setup(&["wined3d.so", "winevulkan.so"], &[]);
+        let b = e.store.open(Some("b")).unwrap();
+        crate::compat::add_bottle_rules(
+            &b.path,
+            &[CompatRule {
+                id: "game".into(),
+                exe: Some("Launcher.exe".into()),
+                env: [("GAME_FLAG".to_string(), "1".to_string())].into(),
+                dll_overrides: Some("xinput1_3=n,b".into()),
+                graphics: Some("wined3d".into()),
+                append_args: vec!["-windowed".into()],
+                replace_exe: Some(crate::compat::ReplaceExe {
+                    substring: "launcher.exe".into(),
+                    replacement: "Game.exe".into(),
+                }),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Exe {
+                    program: "C:\\G\\Launcher.exe".into(),
+                    args: vec!["-a".into()],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(p.compat_rule.as_deref(), Some("game"));
+        assert_eq!(
+            p.argv[1..],
+            [
+                OsString::from("C:\\G\\Game.exe"),
+                OsString::from("-a"),
+                OsString::from("-windowed")
+            ]
+        );
+        assert_eq!(p.env["GAME_FLAG"], "1");
+        assert!(p.env["WINEDLLOVERRIDES"].contains("xinput1_3=n,b"));
+        assert_eq!(p.env[BACKEND_VAR], "wined3d");
+        let other = l
+            .prepare(
+                Some("b"),
+                RunMode::Exe {
+                    program: "x.exe".into(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(other.compat_rule, None);
     }
 
     #[test]

@@ -18,7 +18,9 @@ pub fn user_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CROSSREVERSE_HOME") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     home.join("Library/Application Support/crossreverse")
 }
 
@@ -32,7 +34,10 @@ impl Settings {
     pub fn load(user_dir: &Path) -> Result<Self> {
         let path = user_dir.join(SETTINGS_FILE);
         let file = ConfigFile::load(&path).at(&path)?;
-        Ok(Settings { user_dir: user_dir.to_path_buf(), file })
+        Ok(Settings {
+            user_dir: user_dir.to_path_buf(),
+            file,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -62,11 +67,47 @@ impl Settings {
         roots
     }
 
+    /// Where launcher `.app` bundles go: `[Paths] LaunchersDir`, else
+    /// `~/Applications/crossreverse` (CrossOver uses `~/Applications/CrossOver`).
+    /// With `CROSSREVERSE_HOME` set, defaults inside it so tests never touch
+    /// the real Applications folder.
+    pub fn launchers_dir(&self) -> PathBuf {
+        if let Some(v) = self
+            .file
+            .get("Paths", "LaunchersDir")
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(expand_vars(v, |n| std::env::var(n).ok()));
+        }
+        if std::env::var_os("CROSSREVERSE_HOME").is_some() {
+            return self.user_dir.join("Applications");
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        home.join("Applications/crossreverse")
+    }
+
+    /// Downloaded installers and runtimes.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.user_dir.join("Cache")
+    }
+
+    /// Runtimes installed by `crossreverse runtime install`.
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.user_dir.join("Runtimes")
+    }
+
     pub fn default_runtime(&self) -> Option<&str> {
-        self.file.get("Defaults", "Runtime").filter(|s| !s.is_empty())
+        self.file
+            .get("Defaults", "Runtime")
+            .filter(|s| !s.is_empty())
     }
 
     pub fn default_template(&self) -> &str {
-        self.file.get("Defaults", "Template").filter(|s| !s.is_empty()).unwrap_or(DEFAULT_TEMPLATE)
+        self.file
+            .get("Defaults", "Template")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TEMPLATE)
     }
 }

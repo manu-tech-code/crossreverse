@@ -16,15 +16,43 @@ pub struct Template {
 }
 
 pub const TEMPLATES: &[Template] = &[
-    Template { id: "win11_64", windows_version: "win11", arch: WineArch::Win64, description: "Windows 11 64-bit" },
-    Template { id: "win10_64", windows_version: "win10", arch: WineArch::Win64, description: "Windows 10 64-bit" },
-    Template { id: "win7_64", windows_version: "win7", arch: WineArch::Win64, description: "Windows 7 64-bit" },
-    Template { id: "win10", windows_version: "win10", arch: WineArch::Win32, description: "Windows 10 32-bit" },
-    Template { id: "winxp", windows_version: "winxp", arch: WineArch::Win32, description: "Windows XP 32-bit" },
+    Template {
+        id: "win11_64",
+        windows_version: "win11",
+        arch: WineArch::Win64,
+        description: "Windows 11 64-bit",
+    },
+    Template {
+        id: "win10_64",
+        windows_version: "win10",
+        arch: WineArch::Win64,
+        description: "Windows 10 64-bit",
+    },
+    Template {
+        id: "win7_64",
+        windows_version: "win7",
+        arch: WineArch::Win64,
+        description: "Windows 7 64-bit",
+    },
+    Template {
+        id: "win10",
+        windows_version: "win10",
+        arch: WineArch::Win32,
+        description: "Windows 10 32-bit",
+    },
+    Template {
+        id: "winxp",
+        windows_version: "winxp",
+        arch: WineArch::Win32,
+        description: "Windows XP 32-bit",
+    },
 ];
 
 pub fn find(id: &str) -> Result<&'static Template> {
-    TEMPLATES.iter().find(|t| t.id.eq_ignore_ascii_case(id)).ok_or_else(|| Error::UnknownTemplate(id.to_string()))
+    TEMPLATES
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(id))
+        .ok_or_else(|| Error::UnknownTemplate(id.to_string()))
 }
 
 #[cfg(test)]

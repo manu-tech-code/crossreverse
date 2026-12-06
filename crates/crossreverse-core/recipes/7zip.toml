@@ -1,0 +1,15 @@
+id = "7zip"
+name = "7-Zip"
+category = "Utilities"
+description = "Open-source file archiver (7z, zip, rar and more)."
+homepage = "https://www.7-zip.org"
+template = "win10_64"
+
+[installer]
+url = "https://www.7-zip.org/a/7z2409-x64.exe"
+file_name = "7z2409-x64.exe"
+args = ["/S"]
+
+[[launchers]]
+name = "7-Zip File Manager"
+exe = 'C:\Program Files\7-Zip\7zFM.exe'

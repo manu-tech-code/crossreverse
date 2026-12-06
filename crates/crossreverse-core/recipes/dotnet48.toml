@@ -1,0 +1,16 @@
+id = "dotnet48"
+name = "Microsoft .NET Framework 4.8"
+category = "Runtimes"
+component = true
+description = "The .NET Framework 4.8 runtime, for programs that do not run on Wine Mono."
+homepage = "https://dotnet.microsoft.com/download/dotnet-framework/net48"
+notes = "Large download; installation takes several minutes. Wine Mono is disabled in the bottle (mscoree native)."
+dependencies = ["vcrun2022-x86"]
+dll_overrides = { mscoree = "n" }
+
+[installer]
+url = "https://download.visualstudio.microsoft.com/download/pr/7afca223-55d2-470a-8edc-6a1739ae3252/abd170b4b0ec15ad0222a809b761a036/ndp48-x86-x64-allos-enu.exe"
+file_name = "ndp48-x86-x64-allos-enu.exe"
+args = ["/q", "/norestart"]
+dll_overrides = "mscoree=n"
+ok_exit_codes = [0, 3010]
