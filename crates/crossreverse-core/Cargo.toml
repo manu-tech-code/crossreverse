@@ -1,0 +1,13 @@
+[package]
+name = "crossreverse-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bottle, runtime and launcher engine for crossreverse"
+
+[dependencies]
+thiserror.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

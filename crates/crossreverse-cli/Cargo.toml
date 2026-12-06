@@ -1,0 +1,18 @@
+[package]
+name = "crossreverse-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line front end for crossreverse"
+
+[[bin]]
+name = "crossreverse"
+path = "src/main.rs"
+
+[dependencies]
+crossreverse-core = { path = "../crossreverse-core" }
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
