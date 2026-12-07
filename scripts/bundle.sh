@@ -27,6 +27,8 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/crossreverse-gui" "$BUILD/crossreverse" "$APP/Contents/MacOS/"
+# Drop local symbols (Cargo's strip is off; see Cargo.toml). Must run before codesign.
+strip -x "$APP/Contents/MacOS/crossreverse-gui" "$APP/Contents/MacOS/crossreverse"
 sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
