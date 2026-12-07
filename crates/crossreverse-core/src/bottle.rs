@@ -26,6 +26,14 @@ pub const SECTION_ENV: &str = "EnvironmentVariables";
 pub const SECTION_DLL: &str = "DllOverrides";
 pub const SECTION_BACKEND_FILES: &str = "BackendFiles";
 pub const SECTION_RECIPES: &str = "Recipes";
+/// `[Bottle]` switches (values on/off).
+pub const FLAG_METAL_HUD: &str = "MetalHUD";
+pub const FLAG_HIGH_RES: &str = "HighResolution";
+pub const FLAG_DLSS: &str = "DLSS";
+pub const FLAG_AUTO_GRAPHICS: &str = "AutoGraphics";
+/// Recorded state of `HighResolution` in the prefix registry.
+pub const FLAG_HIGH_RES_APPLIED: &str = "HighResolutionApplied";
+pub const SECTION_ASSOCIATIONS: &str = "Associations";
 /// Suffix for Wine's placeholder DLLs moved aside by a backend link.
 const ORIG_SUFFIX: &str = ".cr-orig";
 
@@ -110,6 +118,50 @@ impl Bottle {
         self.config.set(SECTION_BOTTLE, key, value);
     }
 
+    /// An on/off `[Bottle]` switch; `None` when unset.
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        self.bottle_key(key).map(crate::config::parse_bool)
+    }
+
+    pub fn set_flag(&mut self, key: &str, value: Option<bool>) {
+        match value {
+            Some(v) => self.set_bottle_value(key, if v { "on" } else { "off" }),
+            None => {
+                self.config.remove(SECTION_BOTTLE, key);
+            }
+        }
+    }
+
+    /// Template revision the bottle was made or last upgraded with
+    /// (bottles from before revisions existed count as 1).
+    pub fn template_revision(&self) -> u32 {
+        self.bottle_key("TemplateRevision")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    }
+
+    /// A shared, read-only bottle published for all users.
+    pub fn is_managed(&self) -> bool {
+        self.flag("Managed").unwrap_or(false)
+    }
+
+    /// Whether launchers may claim files with this extension (on unless
+    /// `[Associations] ext = off`).
+    pub fn association_enabled(&self, ext: &str) -> bool {
+        self.config
+            .get(SECTION_ASSOCIATIONS, &ext.to_ascii_lowercase())
+            .is_none_or(crate::config::parse_bool)
+    }
+
+    pub fn set_association(&mut self, ext: &str, enabled: bool) {
+        let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        if enabled {
+            self.config.remove(SECTION_ASSOCIATIONS, &ext);
+        } else {
+            self.config.set(SECTION_ASSOCIATIONS, &ext, "off");
+        }
+    }
+
     pub fn drive_c(&self) -> PathBuf {
         self.path.join("drive_c")
     }
@@ -179,6 +231,31 @@ impl Bottle {
         } else {
             "none"
         }
+    }
+
+    /// Classic-resolution emulation (`[Bottle] EmulateModes`): `Some(true)`
+    /// always on, `Some(false)` always off, `None` = automatic (turned on
+    /// when an old DirectX 9/8/DirectDraw program is launched).
+    pub fn mode_emulation(&self) -> Option<bool> {
+        self.bottle_key("EmulateModes")
+            .map(crate::config::parse_bool)
+    }
+
+    pub fn set_mode_emulation(&mut self, value: Option<bool>) {
+        match value {
+            Some(on) => self.set_bottle_value("EmulateModes", if on { "on" } else { "off" }),
+            None => {
+                self.config.remove(SECTION_BOTTLE, "EmulateModes");
+            }
+        }
+    }
+
+    /// What was last written to the prefix's `EmulateModeset` registry value
+    /// (`[Bottle] EmulateModesApplied`), so the launcher only runs
+    /// `reg add` when it changes.
+    pub fn mode_emulation_applied(&self) -> Option<bool> {
+        self.bottle_key("EmulateModesApplied")
+            .map(crate::config::parse_bool)
     }
 
     /// Recipes installed in this bottle (`[Recipes] id = unix time`).
@@ -310,6 +387,7 @@ mod tests {
             backend: GraphicsBackend::Dxvk,
             overrides: vec![],
             links,
+            env: vec![],
         }
     }
 

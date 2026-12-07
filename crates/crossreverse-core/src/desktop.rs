@@ -244,6 +244,7 @@ pub fn scan(bottle: &Bottle) -> Vec<MenuEntry> {
                             a.program.eq_ignore_ascii_case(t)
                                 || expand_win_vars(&a.program).eq_ignore_ascii_case(t)
                         })
+                        .filter(|a| bottle.association_enabled(&a.extension))
                         .map(|a| a.extension.clone())
                         .collect(),
                     None => Vec::new(),
@@ -584,7 +585,7 @@ fn sanitize_id(s: &str) -> String {
         .collect()
 }
 
-fn register_with_launch_services(app: &Path) {
+pub(crate) fn register_with_launch_services(app: &Path) {
     let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
     if std::env::var_os("CROSSREVERSE_HOME").is_none() {
         let _ = Command::new(lsregister).arg("-f").arg(app).output();

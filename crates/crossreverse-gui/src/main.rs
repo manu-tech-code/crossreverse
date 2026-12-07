@@ -4,32 +4,47 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod i18n;
 mod tasks;
+mod theme;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crossreverse_core::bottle::{SECTION_DLL, SECTION_ENV};
+use crossreverse_core::bottle::{
+    FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES, FLAG_METAL_HUD, SECTION_DLL, SECTION_ENV,
+};
 use crossreverse_core::desktop::{self, MenuEntry};
+use crossreverse_core::detect::{self, FoundInstaller, InstalledApp};
 use crossreverse_core::doctor::{self, Check, Status};
 use crossreverse_core::install::{InstallRequest, Installer, Progress, Target};
 use crossreverse_core::launcher::cli_executable;
+use crossreverse_core::ratings::{self, RatingsFile};
 use crossreverse_core::recipe::Catalog;
 use crossreverse_core::settings::user_dir;
+use crossreverse_core::{crosstie, feed, logs, maintenance, panels, support, urlscheme};
 use crossreverse_core::{
     provision, template, update, Bottle, BottleStore, GraphicsBackend, LaunchOptions, Launcher,
     RunMode, RuntimeRegistry, Settings,
 };
-use eframe::egui::{self, Color32, RichText, Vec2};
-use tasks::{TaskLog, Tasks};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
+    Stroke, Ui, Vec2,
+};
+use i18n::tr;
+use tasks::{TaskLog, TaskState, Tasks};
+use theme::{icon, Kind, Palette, Tone};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CrossReverse")
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([820.0, 520.0])
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([920.0, 600.0])
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -39,6 +54,9 @@ fn main() -> eframe::Result {
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
 }
+
+/// Height of the macOS title bar area the content extends under.
+const TITLEBAR: f32 = 30.0;
 
 /// Everything loaded from disk; cheap to clone into worker threads.
 #[derive(Clone)]
@@ -70,6 +88,15 @@ enum View {
     Settings,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum BottleTab {
+    Programs,
+    Installed,
+    Tools,
+    Logs,
+    Settings,
+}
+
 #[derive(Default)]
 struct NewBottleForm {
     name: String,
@@ -82,6 +109,16 @@ struct RunForm {
     bottle: String,
     program: String,
     args: String,
+    /// Debug-channel preset ("" = no log).
+    debug: String,
+}
+
+/// The log viewer window.
+struct LogView {
+    path: PathBuf,
+    text: String,
+    filter: logs::Filter,
+    grep: String,
 }
 
 #[derive(Default)]
@@ -100,12 +137,16 @@ struct App {
     load_error: Option<String>,
     catalog: Catalog,
     view: View,
+    bottle_tab: BottleTab,
     bottles: Vec<Bottle>,
     default_bottle: Option<String>,
     selected: Option<String>,
     menus: HashMap<String, Vec<MenuEntry>>,
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// `wine --version` per runtime root (spawning Wine is slow).
+    versions: HashMap<PathBuf, Option<String>>,
     tasks: Tasks,
+    activity_open: bool,
     new_bottle: Option<NewBottleForm>,
     run_form: Option<RunForm>,
     confirm_delete: Option<String>,
@@ -123,6 +164,15 @@ struct App {
     dll_key: String,
     dll_val: String,
     feed_url: String,
+    recipe_feed_url: String,
+    av_command: String,
+    ratings: RatingsFile,
+    found: Vec<FoundInstaller>,
+    show_featured: bool,
+    trust_ok: bool,
+    force_ok: bool,
+    apps_cache: HashMap<String, Vec<InstalledApp>>,
+    log_view: Option<LogView>,
     status: String,
     /// Debug: `CROSSREVERSE_GUI_SCREENSHOT=out.png` saves one frame and quits.
     screenshot: Option<PathBuf>,
@@ -134,6 +184,12 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx
             .set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
+        theme::install(&cc.egui_ctx);
+        match std::env::var("CROSSREVERSE_GUI_THEME").as_deref() {
+            Ok("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
+            Ok("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
+            _ => {}
+        }
         let (ctx, load_error) = match Ctx::load() {
             Ok(c) => (c, None),
             Err(e) => {
@@ -152,17 +208,28 @@ impl App {
             }
         };
         let feed_url = update::feed_url(&ctx.settings).unwrap_or_default();
+        let recipe_feed_url = feed::feed_url(&ctx.settings).unwrap_or_default();
+        let av_command = ctx
+            .settings
+            .file
+            .get(crossreverse_core::security::SECTION, "AntiVirusCommand")
+            .unwrap_or("")
+            .to_string();
+        i18n::set_language(ctx.settings.language());
         let mut app = App {
             catalog: Catalog::load(&ctx.settings.user_dir),
             ctx,
             load_error,
             view: View::Bottles,
+            bottle_tab: BottleTab::Programs,
             bottles: Vec::new(),
             default_bottle: None,
             selected: None,
             menus: HashMap::new(),
             icons: HashMap::new(),
+            versions: HashMap::new(),
             tasks: Tasks::new(cc.egui_ctx.clone()),
+            activity_open: false,
             new_bottle: None,
             run_form: None,
             confirm_delete: None,
@@ -183,6 +250,15 @@ impl App {
             dll_key: String::new(),
             dll_val: String::new(),
             feed_url,
+            recipe_feed_url,
+            av_command,
+            ratings: RatingsFile::default(),
+            found: Vec::new(),
+            show_featured: false,
+            trust_ok: false,
+            force_ok: false,
+            apps_cache: HashMap::new(),
+            log_view: None,
             status: String::new(),
             screenshot: std::env::var_os("CROSSREVERSE_GUI_SCREENSHOT").map(PathBuf::from),
             frames: 0,
@@ -192,6 +268,22 @@ impl App {
             Ok("install") => View::Install,
             Ok("runtimes") => View::Runtimes,
             Ok("settings") => View::Settings,
+            Ok("tools") => {
+                app.bottle_tab = BottleTab::Tools;
+                View::Bottles
+            }
+            Ok("bottle-settings") => {
+                app.bottle_tab = BottleTab::Settings;
+                View::Bottles
+            }
+            Ok("installed") => {
+                app.bottle_tab = BottleTab::Installed;
+                View::Bottles
+            }
+            Ok("logs") => {
+                app.bottle_tab = BottleTab::Logs;
+                View::Bottles
+            }
             _ => View::Bottles,
         };
         // Debug: create a bottle through the normal dialog path at startup.
@@ -203,6 +295,12 @@ impl App {
             });
             app.auto_create = true;
         }
+        if std::env::var_os("CROSSREVERSE_GUI_DIALOG").is_some() {
+            app.new_bottle = Some(NewBottleForm {
+                template: app.ctx.settings.default_template().to_string(),
+                ..Default::default()
+            });
+        }
         if let Ok(sel) = std::env::var("CROSSREVERSE_GUI_RECIPE") {
             app.install.new_name = app
                 .catalog
@@ -213,7 +311,63 @@ impl App {
         }
         app.refresh();
         app.doctor = doctor::run(&app.ctx.settings, &app.ctx.store, &app.ctx.runtimes);
+        app.rescan_found();
+        // Background maintenance, like CrossOver's recipe auto-update and
+        // Sparkle's launch-time check.
+        if feed::due(&app.ctx.settings) && app.screenshot.is_none() {
+            app.spawn("Update recipes", |mut c, log| {
+                let r = feed::update(&mut c.settings, &mut |p| log.progress(p))
+                    .map_err(|e| e.to_string())?;
+                c.settings.save().map_err(|e| e.to_string())?;
+                Ok(format!("{} recipes", r.recipes))
+            });
+        }
+        if app
+            .ctx
+            .settings
+            .file
+            .get_bool("Updates", "AutoCheck")
+            .unwrap_or(false)
+            && app.screenshot.is_none()
+        {
+            if let Some(feed) = update::feed_url(&app.ctx.settings) {
+                app.spawn("Check for updates", move |_, _| {
+                    match update::check(&feed) {
+                        Ok(None) => Ok(format!(
+                            "CrossReverse {} is up to date",
+                            update::CURRENT_VERSION
+                        )),
+                        Ok(Some(i)) => Ok(format!("version {} is available: {}", i.version, i.url)),
+                        Err(e) => Err(e.to_string()),
+                    }
+                });
+            }
+        }
         app
+    }
+
+    fn rescan_found(&mut self) {
+        self.found = detect::scan_downloads(
+            &detect::download_dirs(&self.ctx.settings),
+            &self.catalog,
+            30,
+        );
+    }
+
+    fn apps_for(&mut self, b: &Bottle) -> Vec<InstalledApp> {
+        self.apps_cache
+            .entry(b.name.clone())
+            .or_insert_with(|| detect::installed_apps(b))
+            .clone()
+    }
+
+    fn run_form(&self, bottle: &str) -> RunForm {
+        RunForm {
+            bottle: bottle.to_string(),
+            program: String::new(),
+            args: String::new(),
+            debug: String::new(),
+        }
     }
 
     /// Reloads settings, runtimes and bottles from disk.
@@ -222,6 +376,8 @@ impl App {
             self.ctx = c;
         }
         self.catalog = Catalog::load(&self.ctx.settings.user_dir);
+        self.ratings = RatingsFile::load(&self.ctx.settings.user_dir);
+        self.apps_cache.clear();
         self.bottles = self.ctx.store.list().unwrap_or_default();
         self.default_bottle = self.ctx.store.default_name().ok().flatten();
         self.menus.clear();
@@ -269,6 +425,20 @@ impl App {
         tex
     }
 
+    fn runtime_version(&mut self, rt: &crossreverse_core::runtime::WineRuntime) -> Option<String> {
+        self.versions
+            .entry(rt.root.clone())
+            .or_insert_with(|| rt.version())
+            .clone()
+    }
+
+    fn new_bottle_form(&self) -> NewBottleForm {
+        NewBottleForm {
+            template: self.ctx.settings.default_template().to_string(),
+            ..Default::default()
+        }
+    }
+
     // ---------- actions ----------
 
     fn spawn<F>(&mut self, title: impl Into<String>, job: F)
@@ -280,13 +450,45 @@ impl App {
     }
 
     fn launch(&mut self, bottle: &str, mode: RunMode, detach: bool, title: String) {
+        self.launch_with(bottle, mode, detach, title, None);
+    }
+
+    /// Launches, optionally with a debug-channel preset logged to the
+    /// bottle's log folder. A shared (managed) bottle gets a private copy
+    /// first.
+    fn launch_with(
+        &mut self,
+        bottle: &str,
+        mode: RunMode,
+        detach: bool,
+        title: String,
+        debug_preset: Option<String>,
+    ) {
         let bottle = bottle.to_string();
         self.spawn(title, move |c, log| {
+            if let Ok(b) = c.store.open(Some(&bottle)) {
+                if b.is_managed() && !matches!(mode, RunMode::Unix { .. }) {
+                    log.line("Making your private copy of this shared bottle…");
+                    maintenance::adopt_managed(&c.store, &bottle).map_err(|e| e.to_string())?;
+                }
+            }
             let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
-            let opts = LaunchOptions {
+            let mut opts = LaunchOptions {
                 detach,
                 ..Default::default()
             };
+            if let Some(ch) = debug_preset.as_deref().and_then(logs::channels) {
+                let b = c.store.open(Some(&bottle)).map_err(|e| e.to_string())?;
+                let label = match &mode {
+                    RunMode::Exe { program, .. } => program.clone(),
+                    RunMode::Start { document } => document.clone(),
+                    _ => "session".into(),
+                };
+                let path = logs::new_log_path(&b, &label).map_err(|e| e.to_string())?;
+                log.line(format!("logging to {}", path.display()));
+                opts.debug = Some(ch);
+                opts.log_file = Some(path);
+            }
             let p = launcher
                 .prepare(Some(&bottle), mode, &opts)
                 .map_err(|e| e.to_string())?;
@@ -296,7 +498,15 @@ impl App {
             if let Some(r) = &p.compat_rule {
                 log.line(format!("compatibility rule: {r}"));
             }
-            log.line(format!("graphics: {}", p.backend));
+            log.line(format!(
+                "graphics: {}{}",
+                p.backend.label(),
+                if p.auto_backend.is_some() {
+                    " (best for this program)"
+                } else {
+                    ""
+                }
+            ));
             let status = launcher.execute(p).map_err(|e| e.to_string())?;
             if detach {
                 Ok("started".into())
@@ -309,6 +519,21 @@ impl App {
                 }
                 Ok(format!("exited ({status})"))
             }
+        });
+    }
+
+    fn sync_launchers(&mut self, name: &str) {
+        let n = name.to_string();
+        self.spawn(format!("Sync launchers: {n}"), move |c, _| {
+            let b = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
+            let r = desktop::sync(&b, &c.settings.launchers_dir(), &cli_executable())
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "{} created, {} removed, {} unchanged",
+                r.created.len(),
+                r.removed.len(),
+                r.unchanged
+            ))
         });
     }
 
@@ -337,540 +562,1331 @@ impl App {
         self.refresh();
     }
 
-    // ---------- views ----------
+    fn pick_installer(&mut self) {
+        if let Some(f) = rfd::FileDialog::new()
+            .add_filter("Windows installer", &["exe", "msi"])
+            .pick_file()
+        {
+            self.install.selected = None;
+            self.install.installer_file = Some(f.clone());
+            self.install.new_name = f
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.heading("CrossReverse");
-        ui.add_space(6.0);
-        for (v, label) in [
-            (View::Bottles, "Bottles"),
-            (View::Install, "Install"),
-            (View::Runtimes, "Runtimes"),
-            (View::Settings, "Settings"),
+    // ---------- chrome ----------
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        // The traffic lights sit here; let the strip move the window.
+        let (_, drag) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), TITLEBAR), Sense::drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(8), p.accent);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon::WINE,
+                FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.add_space(-1.0);
+                ui.label(theme::strong("CrossReverse").size(14.5));
+                ui.add_space(-7.0);
+                ui.label(
+                    RichText::new(format!("Version {}", update::CURRENT_VERSION))
+                        .size(11.0)
+                        .color(p.text_faint),
+                );
+            });
+        });
+        ui.add_space(18.0);
+
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (v, glyph, label) in [
+            (View::Bottles, icon::SQUARES_FOUR, tr("Library")),
+            (View::Install, icon::DOWNLOAD_SIMPLE, tr("Install Software")),
+            (View::Runtimes, icon::CPU, tr("Runtimes")),
+            (View::Settings, icon::GEAR_SIX, tr("Settings")),
         ] {
-            if ui
-                .selectable_label(self.view == v, RichText::new(label).size(15.0))
-                .clicked()
-            {
+            if theme::nav_item(ui, glyph, label, self.view == v).clicked() {
                 self.view = v;
             }
         }
-        ui.separator();
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.add_space(20.0);
+
+        // Footer: system health, pinned to the bottom.
+        egui::Panel::bottom("sidebar-footer")
+            .frame(Frame::new().inner_margin(Margin::symmetric(0, 10)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let fails = self
+                    .doctor
+                    .iter()
+                    .filter(|c| c.status == Status::Fail)
+                    .count();
+                let warns = self
+                    .doctor
+                    .iter()
+                    .filter(|c| c.status == Status::Warn)
+                    .count();
+                let (color, text) = if fails > 0 {
+                    (p.danger, format!("{fails} problem{}", plural(fails)))
+                } else if warns > 0 {
+                    (p.warning, format!("{warns} warning{}", plural(warns)))
+                } else {
+                    (p.success, tr("System ready").to_string())
+                };
+                let resp = Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            theme::status_dot(ui, color);
+                            ui.vertical(|ui| {
+                                ui.label(theme::strong(text).size(12.5));
+                                ui.add_space(-7.0);
+                                let rt = self
+                                    .ctx
+                                    .settings
+                                    .default_runtime()
+                                    .unwrap_or("no runtime")
+                                    .to_string();
+                                ui.label(
+                                    RichText::new(format!("Default runtime: {rt}"))
+                                        .size(11.0)
+                                        .color(p.text_faint),
+                                );
+                            });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    self.view = View::Runtimes;
+                }
+            });
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new("BOTTLES").small().weak());
-            if ui.small_button("+").on_hover_text("New bottle").clicked() {
-                self.new_bottle = Some(NewBottleForm {
-                    template: self.ctx.settings.default_template().to_string(),
-                    ..Default::default()
-                });
-            }
+            ui.add_space(8.0);
+            theme::overline(ui, tr("Bottles"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(ui, icon::PLUS, tr("New bottle")).clicked() {
+                    self.new_bottle = Some(self.new_bottle_form());
+                }
+            });
         });
         egui::ScrollArea::vertical()
             .id_salt("bottle-list")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                let names: Vec<String> = self.bottles.iter().map(|b| b.name.clone()).collect();
-                for name in names {
-                    let star = if self.default_bottle.as_deref() == Some(name.as_str()) {
-                        " ★"
-                    } else {
-                        ""
-                    };
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let rows: Vec<(String, String)> = self
+                    .bottles
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.name.clone(),
+                            format!(
+                                "{} · {}{}",
+                                pretty_winver(b.windows_version().unwrap_or("")),
+                                b.runtime_name().unwrap_or("default runtime"),
+                                if b.is_managed() { " · shared" } else { "" }
+                            ),
+                        )
+                    })
+                    .collect();
+                for (name, sub) in rows {
                     let sel = self.view == View::Bottles
                         && self.selected.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(sel, format!("{name}{star}")).clicked() {
+                    let star = self.default_bottle.as_deref() == Some(name.as_str());
+                    if theme::list_row(ui, &name, &sub, sel, star).clicked() {
                         self.selected = Some(name);
                         self.view = View::Bottles;
                     }
                 }
                 if self.bottles.is_empty() {
-                    ui.weak("No bottles yet");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        theme::muted(ui, tr("No bottles yet"));
+                    });
                 }
             });
     }
 
-    fn bottles_view(&mut self, ui: &mut egui::Ui) {
-        let Some(name) = self.selected.clone() else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
-                ui.heading("No bottle selected");
-                ui.label("A bottle is a self-contained Windows environment.");
-                if ui.button("Create a bottle").clicked() {
-                    self.new_bottle = Some(NewBottleForm {
-                        template: self.ctx.settings.default_template().to_string(),
-                        ..Default::default()
-                    });
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        ui.horizontal_centered(|ui| {
+            match self.tasks.latest() {
+                Some((TaskState::Running, title, detail)) => {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    ui.label(theme::strong(title).size(12.5));
+                    if !detail.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).size(12.5).color(p.text_muted))
+                                .truncate(),
+                        );
+                    }
                 }
-                ui.label("or drop a Windows installer (.exe / .msi) onto this window.");
+                Some((state, title, detail)) => {
+                    let (g, c) = if state == TaskState::Failed {
+                        (icon::X_CIRCLE, p.danger)
+                    } else {
+                        (icon::CHECK_CIRCLE, p.success)
+                    };
+                    ui.label(RichText::new(g).size(14.0).color(c));
+                    ui.label(theme::strong(title).size(12.5));
+                    ui.add(
+                        egui::Label::new(RichText::new(detail).size(12.5).color(p.text_muted))
+                            .truncate(),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new(icon::CHECK_CIRCLE)
+                            .size(14.0)
+                            .color(p.text_faint),
+                    );
+                    ui.label(
+                        RichText::new(if self.status.is_empty() {
+                            tr("Ready")
+                        } else {
+                            self.status.as_str()
+                        })
+                        .size(12.5)
+                        .color(p.text_muted),
+                    );
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let running = self.tasks.running();
+                let label = if running > 0 {
+                    format!("Activity ({running})")
+                } else {
+                    tr("Activity").to_string()
+                };
+                let glyph = if self.activity_open {
+                    icon::CARET_DOWN
+                } else {
+                    icon::CARET_UP
+                };
+                if theme::button(ui, Kind::Ghost, Some(glyph), &label).clicked() {
+                    self.activity_open = !self.activity_open;
+                }
             });
+        });
+    }
+
+    // ---------- bottles ----------
+
+    fn bottles_view(&mut self, ui: &mut Ui) {
+        let Some(name) = self.selected.clone() else {
+            self.empty_library(ui);
             return;
         };
         let Some(b) = self.bottle(&name).cloned() else {
             return;
         };
+        let p = Palette::of(ui);
+        let is_default = self.default_bottle.as_deref() == Some(b.name.as_str());
+        let rt_name = b
+            .runtime_name()
+            .or(self.ctx.settings.default_runtime())
+            .unwrap_or("none")
+            .to_string();
+        let graphics = match b.graphics_backend().ok().flatten() {
+            Some(g) => g.to_string(),
+            None if b.flag(FLAG_AUTO_GRAPHICS).unwrap_or(false) => "Best".into(),
+            None => "Auto".into(),
+        };
+
+        // Header.
         ui.horizontal(|ui| {
-            ui.heading(&b.name);
-            ui.weak(format!(
-                "{} · {} · runtime {}",
-                b.template().unwrap_or("?"),
-                b.arch().as_str(),
-                b.runtime_name().unwrap_or("default")
-            ));
+            theme::avatar(ui, &theme::initial(&b.name), 56.0, &b.name);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::title(&b.name));
+                    if is_default {
+                        theme::chip(ui, tr("Default"), Tone::Accent);
+                    }
+                    if b.is_managed() {
+                        theme::chip(ui, tr("Shared"), Tone::Warning);
+                    }
+                });
+                ui.add_space(-4.0);
+                let desc = b.description().filter(|d| *d != b.name).unwrap_or("");
+                if !desc.is_empty() {
+                    theme::muted(ui, desc);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    theme::chip(
+                        ui,
+                        &pretty_winver(b.windows_version().unwrap_or("")),
+                        Tone::Neutral,
+                    );
+                    theme::chip(
+                        ui,
+                        if b.arch() == crossreverse_core::WineArch::Win64 {
+                            "64-bit"
+                        } else {
+                            "32-bit"
+                        },
+                        Tone::Neutral,
+                    );
+                    theme::chip(ui, &format!("Runtime: {rt_name}"), Tone::Neutral);
+                    theme::chip(ui, &format!("Graphics: {graphics}"), Tone::Neutral);
+                });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.add_space(2.0);
+                if theme::primary(ui, icon::PLAY, tr("Run Program…")).clicked() {
+                    self.run_form = Some(self.run_form(&b.name));
+                }
+                if theme::secondary(ui, icon::DOWNLOAD_SIMPLE, tr("Install…")).clicked() {
+                    self.install.new_bottle = false;
+                    self.install.existing = b.name.clone();
+                    self.view = View::Install;
+                }
+                ui.add_space(4.0);
+                self.bottle_menu(ui, &b);
+                icon_menu(ui, icon::POWER, tr("Quit programs"), |ui| {
+                    if ui
+                        .button(format!("{}  {}", icon::STOP_CIRCLE, tr("Quit Programs")))
+                        .on_hover_text("Ask Windows programs to close")
+                        .clicked()
+                    {
+                        self.launch(
+                            &b.name,
+                            RunMode::Exe {
+                                program: "wineboot".into(),
+                                args: vec!["--end-session".into()],
+                            },
+                            false,
+                            format!("Quit {}", b.name),
+                        );
+                    }
+                    if ui
+                        .button(format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Reboot")))
+                        .on_hover_text("Restart like Windows does (runs pending setup steps)")
+                        .clicked()
+                    {
+                        self.launch(
+                            &b.name,
+                            RunMode::Exe {
+                                program: "wineboot".into(),
+                                args: vec!["-r".into()],
+                            },
+                            false,
+                            format!("Reboot {}", b.name),
+                        );
+                    }
+                    if ui
+                        .button(
+                            RichText::new(format!("{}  {}", icon::POWER, tr("Force Quit")))
+                                .color(p.danger),
+                        )
+                        .on_hover_text("Kill everything in this bottle at once")
+                        .clicked()
+                    {
+                        self.launch(
+                            &b.name,
+                            RunMode::Wineserver {
+                                args: vec!["-k9".into()],
+                            },
+                            false,
+                            format!("Force quit {}", b.name),
+                        );
+                    }
+                });
+                if theme::icon_button(ui, icon::TERMINAL_WINDOW, tr("Open Terminal")).clicked() {
+                    self.open_in_terminal(&b.name);
+                }
+                if theme::icon_button(ui, icon::FOLDER_OPEN, tr("Open C: Drive")).clicked() {
+                    let _ = Command::new("/usr/bin/open").arg(b.drive_c()).spawn();
+                }
+            });
         });
-        if let Some(d) = b.description() {
-            ui.label(d);
+        ui.add_space(18.0);
+        if b.is_managed() {
+            theme::callout(ui, Tone::Warning, icon::INFO, |ui| {
+                ui.label(
+                    "This bottle is shared with every user of this Mac. Opening a program makes your private copy first.",
+                );
+            });
+            ui.add_space(10.0);
         }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Run Command…").clicked() {
-                self.run_form = Some(RunForm {
-                    bottle: b.name.clone(),
-                    program: String::new(),
-                    args: String::new(),
-                });
+        theme::segmented(
+            ui,
+            &mut self.bottle_tab,
+            &[
+                (BottleTab::Programs, tr("Programs")),
+                (BottleTab::Installed, tr("Installed")),
+                (BottleTab::Tools, tr("Windows Tools")),
+                (BottleTab::Logs, tr("Logs")),
+                (BottleTab::Settings, tr("Settings")),
+            ],
+        );
+        ui.add_space(14.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("bottle-view")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.bottle_tab {
+                BottleTab::Programs => self.programs(ui, &b),
+                BottleTab::Installed => self.installed(ui, &b),
+                BottleTab::Tools => self.tools(ui, &b),
+                BottleTab::Logs => self.logs_tab(ui, &b),
+                BottleTab::Settings => self.bottle_settings(ui, &b),
+            });
+    }
+
+    fn bottle_menu(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
+        icon_menu(ui, icon::DOTS_THREE, tr("More actions"), |ui| {
+            if ui
+                .button(format!(
+                    "{}  {}",
+                    icon::ARROWS_CLOCKWISE,
+                    tr("Sync Launchers")
+                ))
+                .clicked()
+            {
+                self.sync_launchers(&b.name);
             }
-            if ui.button("Install Software…").clicked() {
-                self.install.new_bottle = false;
-                self.install.existing = b.name.clone();
-                self.view = View::Install;
-            }
-            if ui.button("Open C: Drive").clicked() {
-                let _ = Command::new("/usr/bin/open").arg(b.drive_c()).spawn();
-            }
-            if ui.button("Open Terminal").clicked() {
-                self.open_in_terminal(&b.name);
-            }
-            if ui.button("Sync Launchers").clicked() {
-                let n = b.name.clone();
-                self.spawn(format!("Sync launchers: {n}"), move |c, _| {
-                    let b = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
-                    let r = desktop::sync(&b, &c.settings.launchers_dir(), &cli_executable())
-                        .map_err(|e| e.to_string())?;
-                    Ok(format!(
-                        "{} created, {} removed, {} unchanged",
-                        r.created.len(),
-                        r.removed.len(),
-                        r.unchanged
-                    ))
-                });
-            }
-            if ui.button("Show Launchers in Finder").clicked() {
+            if ui
+                .button(format!(
+                    "{}  {}",
+                    icon::ARROW_SQUARE_OUT,
+                    tr("Show Launchers in Finder")
+                ))
+                .clicked()
+            {
                 let dir = self.ctx.settings.launchers_dir().join(&b.name);
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("/usr/bin/open").arg(dir).spawn();
             }
-            if ui
-                .button("Quit")
-                .on_hover_text("Ask Windows programs to close")
-                .clicked()
-            {
-                self.launch(
-                    &b.name,
-                    RunMode::Exe {
-                        program: "wineboot".into(),
-                        args: vec!["--end-session".into()],
-                    },
-                    false,
-                    format!("Quit {}", b.name),
-                );
-            }
-            if ui
-                .button("Force Quit")
-                .on_hover_text("Kill everything in this bottle")
-                .clicked()
-            {
-                self.launch(
-                    &b.name,
-                    RunMode::Wineserver {
-                        args: vec!["-k".into()],
-                    },
-                    false,
-                    format!("Force quit {}", b.name),
-                );
-            }
-            ui.menu_button("More", |ui| {
-                if ui.button("Make Default").clicked() {
-                    let _ = self.ctx.store.set_default(&b.name);
-                    self.refresh();
-                    ui.close();
-                }
-                if ui.button("Rename…").clicked() {
-                    self.rename = Some((b.name.clone(), b.name.clone()));
-                    ui.close();
-                }
-                if ui.button("Duplicate…").clicked() {
-                    self.copy = Some((b.name.clone(), format!("{} copy", b.name)));
-                    ui.close();
-                }
-                if ui.button("Archive…").clicked() {
-                    if let Some(dest) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}.crbottle", b.name))
-                        .save_file()
-                    {
-                        let n = b.name.clone();
-                        self.spawn(format!("Archive {n}"), move |c, _| {
-                            c.store.archive(&n, &dest).map_err(|e| e.to_string())?;
-                            Ok(format!("saved {}", dest.display()))
-                        });
-                    }
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .button(RichText::new("Delete Bottle…").color(Color32::LIGHT_RED))
+            ui.separator();
+            if self.default_bottle.as_deref() != Some(b.name.as_str())
+                && ui
+                    .button(format!("{}  {}", icon::STAR, tr("Make Default")))
                     .clicked()
+            {
+                let _ = self.ctx.store.set_default(&b.name);
+                self.refresh();
+            }
+            if ui
+                .button(format!("{}  {}", icon::PENCIL_SIMPLE, tr("Rename…")))
+                .clicked()
+            {
+                self.rename = Some((b.name.clone(), b.name.clone()));
+            }
+            if ui
+                .button(format!("{}  {}", icon::COPY, tr("Duplicate…")))
+                .clicked()
+            {
+                self.copy = Some((b.name.clone(), format!("{} copy", b.name)));
+            }
+            if ui
+                .button(format!("{}  {}", icon::ARCHIVE, tr("Archive…")))
+                .clicked()
+            {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.crbottle", b.name))
+                    .save_file()
                 {
-                    self.confirm_delete = Some(b.name.clone());
-                    ui.close();
+                    let n = b.name.clone();
+                    self.spawn(format!("Archive {n}"), move |c, _| {
+                        c.store.archive(&n, &dest).map_err(|e| e.to_string())?;
+                        Ok(format!("saved {}", dest.display()))
+                    });
+                }
+            }
+            ui.separator();
+            if ui
+                .button(format!("{}  {}", icon::WRENCH, tr("Repair Bottle")))
+                .on_hover_text("Restore Windows system files removed by anti-virus or quarantine")
+                .clicked()
+            {
+                let n = b.name.clone();
+                self.spawn(format!("Repair {n}"), move |c, log| {
+                    let l = Launcher::new(&c.settings, &c.store, &c.runtimes);
+                    let r = maintenance::repair(&l, &n).map_err(|e| e.to_string())?;
+                    for a in &r.actions {
+                        log.line(a.clone());
+                    }
+                    Ok(format!(
+                        "{} missing system files before, {} after",
+                        r.missing_before.len(),
+                        r.missing_after.len()
+                    ))
+                });
+                self.activity_open = true;
+            }
+            if ui
+                .button(format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Upgrade Now")))
+                .on_hover_text("Apply pending bottle template upgrades")
+                .clicked()
+            {
+                let n = b.name.clone();
+                self.spawn(format!("Upgrade {n}"), move |c, _| {
+                    let mut bb = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
+                    bb.set_bottle_value("TemplateRevision", "1");
+                    bb.save().map_err(|e| e.to_string())?;
+                    let l = Launcher::new(&c.settings, &c.store, &c.runtimes);
+                    let p = l
+                        .prepare(
+                            Some(&n),
+                            RunMode::Wineserver {
+                                args: vec!["-w".into()],
+                            },
+                            &LaunchOptions::default(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let steps = p.template_steps.len();
+                    l.execute(p).map_err(|e| e.to_string())?;
+                    Ok(format!("{steps} step(s) applied"))
+                });
+            }
+            if ui
+                .button(format!("{}  {}", icon::PENCIL_SIMPLE, tr("New Bottle ID")))
+                .on_hover_text("Give the bottle a new identity; its launchers are rebuilt")
+                .clicked()
+            {
+                let n = b.name.clone();
+                self.spawn(format!("New id for {n}"), move |c, _| {
+                    let (id, had) =
+                        maintenance::set_uuid(&c.store, &n, None).map_err(|e| e.to_string())?;
+                    if had {
+                        let bb = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
+                        let _ = desktop::sync(&bb, &c.settings.launchers_dir(), &cli_executable());
+                    }
+                    Ok(format!("id {id}"))
+                });
+            }
+            ui.separator();
+            if !b.is_managed()
+                && ui
+                    .button(format!("{}  {}", icon::GLOBE, tr("Share with All Users")))
+                    .on_hover_text(maintenance::SHARED_ROOT)
+                    .clicked()
+            {
+                let n = b.name.clone();
+                self.spawn(format!("Share {n}"), move |c, _| {
+                    let d = maintenance::publish(
+                        &c.store,
+                        &n,
+                        Path::new(maintenance::SHARED_ROOT),
+                        false,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(format!("shared at {}", d.display()))
+                });
+            }
+            if ui
+                .button(format!(
+                    "{}  {}",
+                    icon::PACKAGE,
+                    tr("Export Installer Package…")
+                ))
+                .on_hover_text("A macOS .pkg that installs this bottle for all users")
+                .clicked()
+            {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.pkg", b.name))
+                    .save_file()
+                {
+                    let n = b.name.clone();
+                    self.spawn(format!("Package {n}"), move |c, _| {
+                        maintenance::package(&c.store, &n, &dest, "1.0")
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!("saved {}", dest.display()))
+                    });
+                }
+            }
+            ui.separator();
+            if ui
+                .button(
+                    RichText::new(format!("{}  {}", icon::TRASH, tr("Delete Bottle…")))
+                        .color(p.danger),
+                )
+                .clicked()
+            {
+                self.confirm_delete = Some(b.name.clone());
+            }
+        });
+    }
+
+    fn empty_library(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        ui.add_space(ui.available_height() * 0.18);
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(20), p.accent_soft);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon::WINE,
+                FontId::proportional(34.0),
+                p.accent,
+            );
+            ui.add_space(12.0);
+            ui.label(theme::title("Run Windows apps on your Mac"));
+            ui.add_space(-2.0);
+            theme::muted(
+                ui,
+                "A bottle is a self-contained Windows environment. Create one, or install an app and a bottle is made for it.",
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let w = 170.0 + 175.0 + 8.0;
+                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                if theme::primary(ui, icon::PLUS, "Create a Bottle").clicked() {
+                    self.new_bottle = Some(self.new_bottle_form());
+                }
+                if theme::secondary(ui, icon::DOWNLOAD_SIMPLE, "Install Software").clicked() {
+                    self.view = View::Install;
                 }
             });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("You can also drop a Windows installer (.exe or .msi) onto this window.")
+                    .size(12.0)
+                    .color(p.text_faint),
+            );
         });
-        ui.separator();
+    }
 
+    fn programs(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
         let ctx = ui.ctx().clone();
-        egui::ScrollArea::vertical()
-            .id_salt("bottle-view")
-            .show(ui, |ui| {
-                // Launchers grid.
-                ui.label(RichText::new("Programs").strong());
-                let entries: Vec<MenuEntry> = self
-                    .menus_for(&b)
-                    .into_iter()
-                    .filter(|e| !e.hidden)
-                    .collect();
-                if entries.is_empty() {
-                    ui.weak(
-                        "No programs yet. Install software, or use Run Command to start a program.",
+        let entries: Vec<MenuEntry> = self
+            .menus_for(b)
+            .into_iter()
+            .filter(|e| !e.hidden)
+            .collect();
+        if entries.is_empty() {
+            theme::card(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(icon::APP_WINDOW)
+                            .size(34.0)
+                            .color(p.text_faint),
                     );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for e in entries {
-                        let png = b.desktopdata().join("icons").join(format!("{}.png", e.id));
-                        let tex = if png.is_file() {
-                            self.icon(&ctx, &png)
-                        } else {
-                            None
-                        };
-                        let resp = ui
-                            .allocate_ui(Vec2::new(96.0, 104.0), |ui| {
-                                ui.vertical_centered(|ui| {
-                                    let r = match &tex {
-                                        Some(t) => ui.add(
-                                            egui::Image::from_texture(t)
-                                                .fit_to_exact_size(Vec2::splat(56.0))
-                                                .sense(egui::Sense::click()),
-                                        ),
-                                        None => ui.add(
-                                            egui::Button::new(RichText::new("▣").size(36.0))
-                                                .min_size(Vec2::splat(56.0)),
-                                        ),
-                                    };
-                                    ui.add(egui::Label::new(RichText::new(&e.name).small()).wrap());
-                                    r
-                                })
-                                .inner
-                            })
-                            .inner;
-                        let resp = resp.on_hover_text(e.target.clone().unwrap_or_default());
-                        if resp.double_clicked() || resp.clicked() {
-                            self.launch(
-                                &b.name,
-                                RunMode::Start {
-                                    document: e.lnk.to_string_lossy().into_owned(),
-                                },
-                                true,
-                                format!("Open {}", e.name),
-                            );
+                    ui.label(theme::strong(tr("No programs yet")).size(15.0));
+                    theme::muted(
+                        ui,
+                        "Install software into this bottle, or run a program directly.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 290.0).max(0.0) / 2.0);
+                        if theme::secondary(ui, icon::DOWNLOAD_SIMPLE, "Install Software").clicked()
+                        {
+                            self.install.new_bottle = false;
+                            self.install.existing = b.name.clone();
+                            self.view = View::Install;
                         }
+                        if theme::secondary(ui, icon::PLAY, tr("Run Program…")).clicked() {
+                            self.run_form = Some(self.run_form(&b.name));
+                        }
+                    });
+                    ui.add_space(18.0);
+                });
+            });
+            return;
+        }
+        theme::overline(
+            ui,
+            &format!("{} program{}", entries.len(), plural(entries.len())),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(12.0);
+            for e in entries {
+                let png = b.desktopdata().join("icons").join(format!("{}.png", e.id));
+                let tex = if png.is_file() {
+                    self.icon(&ctx, &png)
+                } else {
+                    None
+                };
+                let resp = theme::tile(ui, Vec2::new(132.0, 124.0), &e.name, |ui, r| match &tex {
+                    Some(t) => {
+                        egui::Image::from_texture(t)
+                            .fit_to_exact_size(r.size())
+                            .paint_at(ui, r);
+                    }
+                    None => {
+                        ui.painter().rect_filled(r, CornerRadius::same(12), p.field);
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            icon::APP_WINDOW,
+                            FontId::proportional(28.0),
+                            p.text_faint,
+                        );
                     }
                 });
-                ui.add_space(10.0);
-                ui.collapsing("Windows tools", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, prog) in [
-                            ("Wine Configuration", "winecfg"),
-                            ("Registry Editor", "regedit"),
-                            ("Task Manager", "taskmgr"),
-                            ("Control Panel", "control"),
-                            ("File Explorer", "explorer"),
-                            ("Command Prompt", "wineconsole"),
-                            ("Uninstall Programs", "uninstaller"),
-                        ] {
-                            if ui.button(label).clicked() {
+                if resp
+                    .on_hover_text(e.target.clone().unwrap_or_default())
+                    .clicked()
+                {
+                    self.launch(
+                        &b.name,
+                        RunMode::Start {
+                            document: e.lnk.to_string_lossy().into_owned(),
+                        },
+                        true,
+                        format!("Open {}", e.name),
+                    );
+                }
+            }
+        });
+    }
+
+    fn tools(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
+        theme::overline(ui, tr("Control panels"));
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(12.0);
+            for panel in panels::list(b) {
+                let glyph = match panel.id.as_str() {
+                    "winecfg" => icon::SLIDERS,
+                    "regedit" => icon::TREE_STRUCTURE,
+                    "taskmgr" => icon::PULSE,
+                    "control" => icon::GEAR_SIX,
+                    "explorer" => icon::FOLDER_OPEN,
+                    "cmd" => icon::TERMINAL,
+                    "uninstaller" => icon::TRASH,
+                    "joystick" => icon::GAME_CONTROLLER,
+                    "internet" => icon::GLOBE,
+                    "dxdiag" => icon::INFO,
+                    "notepad" => icon::PENCIL_SIMPLE,
+                    _ => icon::WRENCH,
+                };
+                let resp = theme::tile(ui, Vec2::new(132.0, 124.0), &panel.name, |ui, r| {
+                    let r = egui::Rect::from_center_size(r.center(), Vec2::splat(46.0));
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::same(12), p.accent_soft);
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        FontId::proportional(22.0),
+                        p.accent,
+                    );
+                });
+                if resp.on_hover_text(&panel.description).clicked() {
+                    self.launch(
+                        &b.name,
+                        panel.mode(),
+                        true,
+                        format!("{} ({})", panel.name, b.name),
+                    );
+                }
+            }
+        });
+    }
+
+    fn installed(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
+        let apps = self.apps_for(b);
+        theme::section(
+            ui,
+            tr("Installed programs"),
+            Some("From Windows' Add/Remove Programs list in this bottle."),
+            |ui| {
+                if apps.is_empty() {
+                    theme::muted(ui, "No programs are registered yet.");
+                }
+                for (i, a) in apps.iter().enumerate() {
+                    if i > 0 {
+                        theme::divider(ui);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(34.0);
+                        category_badge(ui, "", 30.0);
+                        ui.vertical(|ui| {
+                            ui.label(theme::strong(&a.display_name));
+                            ui.add_space(-6.0);
+                            let mut sub: Vec<&str> = Vec::new();
+                            if !a.version.is_empty() {
+                                sub.push(&a.version);
+                            }
+                            if !a.publisher.is_empty() {
+                                sub.push(&a.publisher);
+                            }
+                            ui.label(
+                                RichText::new(sub.join(" · "))
+                                    .size(11.5)
+                                    .color(p.text_faint),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !a.uninstall.is_empty()
+                                && theme::button(ui, Kind::Ghost, Some(icon::TRASH), "")
+                                    .on_hover_text("Uninstall")
+                                    .clicked()
+                            {
                                 self.launch(
                                     &b.name,
                                     RunMode::Exe {
-                                        program: prog.into(),
-                                        args: vec![],
+                                        program: "uninstaller".into(),
+                                        args: vec!["--remove".into(), a.key.clone()],
                                     },
-                                    true,
-                                    format!("{label} ({})", b.name),
+                                    false,
+                                    format!("Uninstall {}", a.display_name),
                                 );
                             }
+                            theme::chip(
+                                ui,
+                                if a.scope == "user" {
+                                    "this user"
+                                } else {
+                                    "all users"
+                                },
+                                Tone::Neutral,
+                            );
+                        });
+                    });
+                }
+            },
+        );
+    }
+
+    fn logs_tab(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
+        theme::section(
+            ui,
+            tr("Debug logs"),
+            Some("Pick a preset in Run Program to record what Wine does."),
+            |ui| {
+                let list = logs::list(b);
+                if list.is_empty() {
+                    theme::muted(ui, "No logs yet.");
+                }
+                for (i, l) in list.into_iter().take(20).enumerate() {
+                    if i > 0 {
+                        theme::divider(ui);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::FILE_PLUS).color(p.text_faint));
+                        ui.label(
+                            RichText::new(l.path.file_name().unwrap_or_default().to_string_lossy())
+                                .monospace()
+                                .size(12.5),
+                        );
+                        theme::chip(ui, &format!("{} KB", l.size / 1024), Tone::Neutral);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, Kind::Secondary, None, tr("Open")).clicked() {
+                                let text = logs::tail(&l.path, 8 * 1024 * 1024).unwrap_or_default();
+                                self.log_view = Some(LogView {
+                                    path: l.path.clone(),
+                                    text,
+                                    filter: logs::Filter {
+                                        collapse: true,
+                                        ..Default::default()
+                                    },
+                                    grep: String::new(),
+                                });
+                            }
+                        });
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(ui, Kind::Ghost, Some(icon::TRASH), tr("Delete Logs"))
+                            .clicked()
+                        {
+                            let n = logs::prune(b, 0);
+                            self.status = format!("Deleted {n} log(s)");
+                        }
+                        if theme::button(
+                            ui,
+                            Kind::Ghost,
+                            Some(icon::ARROW_SQUARE_OUT),
+                            tr("Show in Finder"),
+                        )
+                        .clicked()
+                        {
+                            let dir = logs::logs_dir(b);
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = Command::new("/usr/bin/open").arg(dir).spawn();
                         }
                     });
                 });
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Bottle settings")
-                    .default_open(true)
-                    .show(ui, |ui| self.bottle_settings(ui, &b));
-            });
+            },
+        );
     }
 
-    fn bottle_settings(&mut self, ui: &mut egui::Ui, b: &Bottle) {
+    fn bottle_settings(&mut self, ui: &mut Ui, b: &Bottle) {
+        let p = Palette::of(ui);
         let mut b = b.clone();
-        egui::Grid::new("bottle-settings")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Graphics");
-                let current = b.graphics_backend().ok().flatten();
-                let label = current
-                    .map(|g| g.to_string())
-                    .unwrap_or_else(|| "auto".into());
-                let rt = self
-                    .ctx
-                    .runtimes
-                    .resolve(b.runtime_name(), self.ctx.settings.default_runtime())
-                    .ok();
-                egui::ComboBox::from_id_salt("graphics")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        let auto_label = match &rt {
-                            Some(r) => format!(
-                                "auto ({})",
-                                crossreverse_core::graphics::default_backend(r)
-                            ),
-                            None => "auto".into(),
+        let rt = self
+            .ctx
+            .runtimes
+            .resolve(b.runtime_name(), self.ctx.settings.default_runtime())
+            .ok();
+
+        theme::section(
+            ui,
+            tr("Compatibility"),
+            Some("How Windows programs in this bottle are run."),
+            |ui| {
+                theme::form_row(
+                    ui,
+                    tr("Runtime"),
+                    Some("The Wine build this bottle uses"),
+                    |ui| {
+                        let rname = b.runtime_name().unwrap_or("").to_string();
+                        egui::ComboBox::from_id_salt("runtime")
+                            .width(220.0)
+                            .selected_text(if rname.is_empty() { "Default" } else { &rname })
+                            .show_ui(ui, |ui| {
+                                for r in self.ctx.runtimes.list().into_iter().flatten() {
+                                    if ui.selectable_label(rname == r.name, &r.name).clicked() {
+                                        b.set_bottle_value("Runtime", &r.name);
+                                        self.save_bottle(&b);
+                                    }
+                                }
+                            });
+                    },
+                );
+                theme::divider(ui);
+                theme::form_row(
+                    ui,
+                    tr("Windows version"),
+                    Some("Reported to programs"),
+                    |ui| {
+                        let winver = b.windows_version().unwrap_or("?").to_string();
+                        egui::ComboBox::from_id_salt("winver")
+                            .width(220.0)
+                            .selected_text(pretty_winver(&winver))
+                            .show_ui(ui, |ui| {
+                                for v in [
+                                    "win11", "win10", "win81", "win8", "win7", "vista", "winxp64",
+                                    "winxp", "win2k", "win98",
+                                ] {
+                                    if ui.selectable_label(winver == v, pretty_winver(v)).clicked()
+                                    {
+                                        let n = b.name.clone();
+                                        let v = v.to_string();
+                                        self.spawn(
+                                            format!("Set Windows version {v}"),
+                                            move |c, _| {
+                                                let launcher = Launcher::new(
+                                                    &c.settings,
+                                                    &c.store,
+                                                    &c.runtimes,
+                                                );
+                                                let p = launcher
+                                                    .prepare(
+                                                        Some(&n),
+                                                        RunMode::Exe {
+                                                            program: "winecfg".into(),
+                                                            args: vec!["-v".into(), v.clone()],
+                                                        },
+                                                        &LaunchOptions::default(),
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                launcher.execute(p).map_err(|e| e.to_string())?;
+                                                let mut b = c
+                                                    .store
+                                                    .open(Some(&n))
+                                                    .map_err(|e| e.to_string())?;
+                                                b.set_bottle_value("WindowsVersion", &v);
+                                                b.save().map_err(|e| e.to_string())?;
+                                                Ok(format!("now {v}"))
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                    },
+                );
+                theme::divider(ui);
+                theme::form_row(
+                    ui,
+                    tr("Graphics"),
+                    Some("How DirectX is translated"),
+                    |ui| {
+                        let current = b.graphics_backend().ok().flatten();
+                        let best = b.flag(FLAG_AUTO_GRAPHICS).unwrap_or(false);
+                        let label = match (current, best) {
+                            (Some(g), _) => g.label().to_string(),
+                            (None, true) => tr("Best backend for each program").to_string(),
+                            (None, false) => "Automatic".into(),
                         };
-                        if ui.selectable_label(current.is_none(), auto_label).clicked() {
-                            b.set_graphics_backend(None);
+                        egui::ComboBox::from_id_salt("graphics")
+                        .width(220.0)
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            let auto_label = match &rt {
+                                Some(r) => format!(
+                                    "Automatic ({})",
+                                    crossreverse_core::graphics::default_backend(r)
+                                ),
+                                None => "Automatic".into(),
+                            };
+                            if ui
+                                .selectable_label(
+                                    current.is_none() && best,
+                                    tr("Best backend for each program"),
+                                )
+                                .on_hover_text(
+                                    "Picks D3DMetal, DXMT, DXVK or OpenGL from each program's DirectX version",
+                                )
+                                .clicked()
+                            {
+                                b.set_graphics_backend(None);
+                                b.set_flag(FLAG_AUTO_GRAPHICS, Some(true));
+                                self.save_bottle(&b);
+                            }
+                            if ui
+                                .selectable_label(current.is_none() && !best, auto_label)
+                                .clicked()
+                            {
+                                b.set_graphics_backend(None);
+                                b.set_flag(FLAG_AUTO_GRAPHICS, Some(false));
+                                self.save_bottle(&b);
+                            }
+                            for g in GraphicsBackend::ALL {
+                                let usable = rt.as_ref().is_some_and(|r| {
+                                    crossreverse_core::graphics::resolve(
+                                        g,
+                                        r,
+                                        b.arch() == crossreverse_core::WineArch::Win64,
+                                        |n| self.ctx.runtimes.component(n),
+                                    )
+                                    .is_ok()
+                                });
+                                let text = if usable {
+                                    g.label().to_string()
+                                } else {
+                                    format!("{} (unavailable)", g.label())
+                                };
+                                if ui.selectable_label(current == Some(g), text).clicked() {
+                                    b.set_graphics_backend(Some(g));
+                                    self.save_bottle(&b);
+                                }
+                            }
+                        });
+                    },
+                );
+                theme::divider(ui);
+                theme::form_row(
+                    ui,
+                    tr("Synchronization"),
+                    Some("msync is fastest on macOS"),
+                    |ui| {
+                        let mode = b.sync_mode();
+                        egui::ComboBox::from_id_salt("sync")
+                            .width(220.0)
+                            .selected_text(mode)
+                            .show_ui(ui, |ui| {
+                                for m in ["msync", "esync", "none"] {
+                                    if ui.selectable_label(mode == m, m).clicked()
+                                        && b.set_sync(m).is_ok()
+                                    {
+                                        self.save_bottle(&b);
+                                    }
+                                }
+                            });
+                    },
+                );
+            },
+        );
+        ui.add_space(12.0);
+
+        theme::section(
+            ui,
+            tr("Display"),
+            Some("Applied the next time a program starts."),
+            |ui| {
+                let emu = b.mode_emulation();
+                let supported = rt.as_ref().is_some_and(|r| r.supports_mode_emulation());
+                let label = |v: Option<bool>| match v {
+                    None => "Automatic (old DirectX games)",
+                    Some(true) => "On",
+                    Some(false) => "Off",
+                };
+                theme::form_row(
+                    ui,
+                    tr("Classic resolutions"),
+                    Some(if supported {
+                        "Fakes 640x480 and similar for old 4:3 games"
+                    } else {
+                        "Needs Wine 10+; turning it on switches the runtime"
+                    }),
+                    |ui| {
+                        egui::ComboBox::from_id_salt("emulate-modes")
+                            .width(220.0)
+                            .selected_text(label(emu))
+                            .show_ui(ui, |ui| {
+                                for v in [None, Some(true), Some(false)] {
+                                    if ui.selectable_label(emu == v, label(v)).clicked() && emu != v
+                                    {
+                                        let n = b.name.clone();
+                                        self.spawn(
+                                            format!("Classic resolutions: {}", label(v)),
+                                            move |c, log| {
+                                                let launcher = Launcher::new(
+                                                    &c.settings,
+                                                    &c.store,
+                                                    &c.runtimes,
+                                                );
+                                                if let Some(rt) = launcher
+                                                    .set_mode_emulation(&n, v)
+                                                    .map_err(|e| e.to_string())?
+                                                {
+                                                    log.line(format!(
+                                                        "moved '{n}' to runtime '{rt}'; it is upgraded on the next launch"
+                                                    ));
+                                                }
+                                                Ok(format!("now {}", label(v)))
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                    },
+                );
+                theme::divider(ui);
+                for (i, (flag, label, help)) in [
+                    (
+                        FLAG_HIGH_RES,
+                        tr("High resolution (Retina) mode"),
+                        "Programs see the screen's full pixel count",
+                    ),
+                    (
+                        FLAG_METAL_HUD,
+                        tr("Metal performance HUD"),
+                        "Frame rate and GPU timing overlay",
+                    ),
+                    (
+                        FLAG_DLSS,
+                        tr("DLSS (via MetalFX)"),
+                        "D3DMetal or DXMT, Apple silicon, macOS 14+",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        theme::divider(ui);
+                    }
+                    theme::form_row(ui, label, Some(help), |ui| {
+                        let mut on = b.flag(flag).unwrap_or(false);
+                        if toggle(ui, &mut on).changed() {
+                            b.set_flag(flag, Some(on));
                             self.save_bottle(&b);
                         }
-                        for g in GraphicsBackend::ALL {
-                            let usable = rt.as_ref().is_some_and(|r| {
-                                crossreverse_core::graphics::resolve(
-                                    g,
-                                    r,
-                                    b.arch() == crossreverse_core::WineArch::Win64,
-                                    |n| self.ctx.runtimes.component(n),
-                                )
-                                .is_ok()
-                            });
-                            let text = if usable {
-                                g.to_string()
-                            } else {
-                                format!("{g} (unavailable)")
-                            };
-                            if ui.selectable_label(current == Some(g), text).clicked() {
-                                b.set_graphics_backend(Some(g));
-                                self.save_bottle(&b);
-                            }
-                        }
                     });
-                ui.end_row();
+                }
+            },
+        );
+        ui.add_space(12.0);
 
-                ui.label("Sync");
-                let mode = b.sync_mode();
-                egui::ComboBox::from_id_salt("sync")
-                    .selected_text(mode)
-                    .show_ui(ui, |ui| {
-                        for m in ["msync", "esync", "none"] {
-                            if ui.selectable_label(mode == m, m).clicked() && b.set_sync(m).is_ok()
-                            {
-                                self.save_bottle(&b);
-                            }
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Windows version");
-                let winver = b.windows_version().unwrap_or("?").to_string();
-                egui::ComboBox::from_id_salt("winver")
-                    .selected_text(&winver)
-                    .show_ui(ui, |ui| {
-                        for v in ["win11", "win10", "win81", "win8", "win7", "vista", "winxp"] {
-                            if ui.selectable_label(winver == v, v).clicked() {
-                                let n = b.name.clone();
-                                let v = v.to_string();
-                                self.spawn(format!("Set Windows version {v}"), move |c, _| {
-                                    let launcher =
-                                        Launcher::new(&c.settings, &c.store, &c.runtimes);
-                                    let p = launcher
-                                        .prepare(
-                                            Some(&n),
-                                            RunMode::Exe {
-                                                program: "winecfg".into(),
-                                                args: vec!["-v".into(), v.clone()],
-                                            },
-                                            &LaunchOptions::default(),
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                    launcher.execute(p).map_err(|e| e.to_string())?;
-                                    let mut b =
-                                        c.store.open(Some(&n)).map_err(|e| e.to_string())?;
-                                    b.set_bottle_value("WindowsVersion", &v);
-                                    b.save().map_err(|e| e.to_string())?;
-                                    Ok(format!("now {v}"))
-                                });
-                            }
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Runtime");
-                let rname = b.runtime_name().unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt("runtime")
-                    .selected_text(if rname.is_empty() { "default" } else { &rname })
-                    .show_ui(ui, |ui| {
-                        for r in self.ctx.runtimes.list().into_iter().flatten() {
-                            if ui.selectable_label(rname == r.name, &r.name).clicked() {
-                                b.set_bottle_value("Runtime", &r.name);
-                                self.save_bottle(&b);
-                            }
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Description");
+        theme::section(ui, tr("General"), None, |ui| {
+            theme::form_row(ui, tr("Description"), None, |ui| {
                 let mut desc = b.description().unwrap_or("").to_string();
-                if ui.text_edit_singleline(&mut desc).lost_focus()
+                if theme::text_field(ui, &mut desc, "What this bottle is for", 320.0).lost_focus()
                     && Some(desc.as_str()) != b.description()
                 {
                     b.set_bottle_value("Description", &desc);
                     self.save_bottle(&b);
                 }
-                ui.end_row();
-
-                ui.label("Retina mode");
-                let mut retina = b
-                    .config
-                    .get(SECTION_ENV, "CR_RETINA")
-                    .is_some_and(crossreverse_core::config::parse_bool);
-                if ui
-                    .checkbox(
-                        &mut retina,
-                        "High resolution (Windows apps see the full pixel count)",
-                    )
-                    .changed()
-                {
-                    if retina {
-                        b.config.set(SECTION_ENV, "CR_RETINA", "1");
-                    } else {
-                        b.config.remove(SECTION_ENV, "CR_RETINA");
+            });
+            theme::divider(ui);
+            theme::form_row(ui, "Location", None, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::icon_button(ui, icon::ARROW_SQUARE_OUT, "Show in Finder").clicked() {
+                        let _ = Command::new("/usr/bin/open").arg(&b.path).spawn();
                     }
-                    self.save_bottle(&b);
-                    let n = b.name.clone();
-                    let reg = format!(
-                        "[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\n\"RetinaMode\"=\"{}\"\n",
-                        if retina { "y" } else { "n" }
-                    );
-                    self.spawn("Retina mode", move |c, _| apply_reg(&c, &n, &reg));
-                }
-                ui.end_row();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        theme::path_label(ui, &b.path.display().to_string());
+                    });
+                });
             });
-
-        ui.add_space(6.0);
-        ui.label(RichText::new("Environment variables").strong());
-        let mut changed = false;
-        for (k, v) in b.config.entries(SECTION_ENV) {
-            ui.horizontal(|ui| {
-                ui.monospace(format!("{k}={v}"));
-                if ui.small_button("✕").clicked() {
-                    b.config.remove(SECTION_ENV, &k);
-                    changed = true;
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.env_key)
-                    .hint_text("NAME")
-                    .desired_width(160.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.env_val)
-                    .hint_text("value")
-                    .desired_width(200.0),
-            );
-            if ui.button("Add").clicked() && !self.env_key.trim().is_empty() {
-                b.config
-                    .set(SECTION_ENV, self.env_key.trim(), self.env_val.trim());
-                self.env_key.clear();
-                self.env_val.clear();
-                changed = true;
+            let recipes = b.installed_recipes();
+            if !recipes.is_empty() {
+                theme::divider(ui);
+                theme::form_row(ui, "Installed recipes", None, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for r in &recipes {
+                            theme::chip(ui, r, Tone::Neutral);
+                        }
+                    });
+                });
             }
         });
-        ui.add_space(6.0);
-        ui.label(RichText::new("DLL overrides").strong());
-        for (k, v) in b.config.entries(SECTION_DLL) {
-            ui.horizontal(|ui| {
-                ui.monospace(format!("{k} = {v}"));
-                if ui.small_button("✕").clicked() {
-                    b.config.remove(SECTION_DLL, &k);
-                    changed = true;
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.dll_key)
-                    .hint_text("dll (e.g. d3d11)")
-                    .desired_width(160.0),
+        ui.add_space(12.0);
+
+        let sys = crossreverse_core::registry::Hive::load(&b.path.join("system.reg"));
+        let user = crossreverse_core::registry::Hive::load(&b.path.join("user.reg"));
+        let assocs = crossreverse_core::registry::associations(&sys, &user);
+        if !assocs.is_empty() {
+            let mut toggled = false;
+            theme::section(
+                ui,
+                tr("File associations"),
+                Some("Checked types open in this bottle when you double-click them in Finder."),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for a in &assocs {
+                            let mut on = b.association_enabled(&a.extension);
+                            if ui
+                                .checkbox(&mut on, format!(".{}", a.extension))
+                                .on_hover_text(&a.program)
+                                .changed()
+                            {
+                                b.set_association(&a.extension, on);
+                                toggled = true;
+                            }
+                        }
+                    });
+                },
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.dll_val)
-                    .hint_text("n,b | b | n | d")
-                    .desired_width(120.0),
-            );
-            if ui.button("Add").clicked() && !self.dll_key.trim().is_empty() {
-                b.config
-                    .set(SECTION_DLL, self.dll_key.trim(), self.dll_val.trim());
-                self.dll_key.clear();
-                self.dll_val.clear();
-                changed = true;
+            if toggled {
+                self.save_bottle(&b);
+                let n = b.name.clone();
+                self.spawn("Update file associations", move |c, _| {
+                    let bb = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
+                    let r = desktop::sync(&bb, &c.settings.launchers_dir(), &cli_executable())
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("{} launcher(s) rebuilt", r.created.len()))
+                });
             }
+            ui.add_space(12.0);
+        }
+
+        let mut changed = false;
+        ui.columns(2, |cols| {
+            changed |= key_value_card(
+                &mut cols[0],
+                tr("Environment variables"),
+                "Set for every program in this bottle.",
+                &mut b,
+                SECTION_ENV,
+                "=",
+                (&mut self.env_key, "NAME"),
+                (&mut self.env_val, "value"),
+            );
+            changed |= key_value_card(
+                &mut cols[1],
+                tr("DLL overrides"),
+                "native (n), builtin (b), or disabled.",
+                &mut b,
+                SECTION_DLL,
+                " = ",
+                (&mut self.dll_key, "dll, e.g. d3d11"),
+                (&mut self.dll_val, "n,b"),
+            );
         });
         if changed {
             self.save_bottle(&b);
         }
-        ui.add_space(4.0);
-        ui.weak(format!("Location: {}", b.path.display()));
-        let recipes = b.installed_recipes();
-        if !recipes.is_empty() {
-            ui.weak(format!("Installed recipes: {}", recipes.join(", ")));
-        }
+        let _ = p;
+        ui.add_space(12.0);
     }
 
-    fn install_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Install Windows software");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.install.search)
-                    .hint_text("Search apps…")
-                    .desired_width(260.0),
-            );
-            if ui
-                .button("Install an unlisted app…")
-                .on_hover_text("Pick any setup.exe or .msi")
-                .clicked()
-            {
-                if let Some(f) = rfd::FileDialog::new()
-                    .add_filter("Windows installer", &["exe", "msi"])
-                    .pick_file()
+    // ---------- install ----------
+
+    fn install_view(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        theme::page_header(
+            ui,
+            tr("Install Software"),
+            tr("Pick an app from the catalog, or run any Windows installer."),
+            |ui| {
+                if theme::secondary(ui, icon::FILE_PLUS, tr("Choose Installer…"))
+                    .on_hover_text("Pick any setup.exe or .msi")
+                    .clicked()
                 {
-                    self.install.selected = None;
-                    self.install.installer_file = Some(f.clone());
-                    self.install.new_name = f
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
+                    self.pick_installer();
                 }
-            }
-        });
-        ui.separator();
-        let recipes: Vec<_> = if self.install.search.trim().is_empty() {
+                if theme::button(ui, Kind::Ghost, Some(icon::ARCHIVE), tr("Import CrossTie…"))
+                    .on_hover_text("Convert a .tie or .c4p file into recipes (marked untrusted)")
+                    .clicked()
+                {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("CrossTie", &["tie", "c4p", "xml"])
+                        .pick_file()
+                    {
+                        self.spawn("Import CrossTie file", move |c, log| {
+                            let rep = crosstie::import_file(&f).map_err(|e| e.to_string())?;
+                            for w in rep.warnings.iter().take(5) {
+                                log.line(format!("warning: {w}"));
+                            }
+                            let name = format!(
+                                "crosstie-{}",
+                                f.file_stem().unwrap_or_default().to_string_lossy()
+                            );
+                            let out = crosstie::save_bundle(
+                                &c.settings.user_dir,
+                                &name,
+                                &rep.recipes,
+                                false,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(format!(
+                                "{} recipes into {}",
+                                rep.recipes.len(),
+                                out.display()
+                            ))
+                        });
+                    }
+                }
+                let last = match feed::last_updated(&self.ctx.settings) {
+                    Some(t) => format!("Last updated at unix time {t}"),
+                    None if feed::feed_url(&self.ctx.settings).is_some() => "Never updated".into(),
+                    None => "Set a recipe feed in Settings first".into(),
+                };
+                if theme::button(
+                    ui,
+                    Kind::Ghost,
+                    Some(icon::ARROWS_CLOCKWISE),
+                    tr("Update Recipes"),
+                )
+                .on_hover_text(last)
+                .clicked()
+                {
+                    self.spawn("Update recipes", |mut c, log| {
+                        let r = feed::update(&mut c.settings, &mut |p| log.progress(p))
+                            .map_err(|e| e.to_string())?;
+                        c.settings.save().map_err(|e| e.to_string())?;
+                        Ok(format!("{} recipes", r.recipes))
+                    });
+                    self.activity_open = true;
+                }
+            },
+        );
+        let lang = i18n::language();
+        let recipes: Vec<_> = if self.show_featured {
+            self.catalog.featured().into_iter().cloned().collect()
+        } else if self.install.search.trim().is_empty() {
             self.catalog
                 .all()
                 .iter()
@@ -884,439 +1900,1240 @@ impl App {
                 .cloned()
                 .collect()
         };
+
         egui::Panel::left("recipe-list")
-            .default_size(260.0)
+            .default_size(290.0)
+            .size_range(240.0..=420.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin {
+                left: 0,
+                right: 16,
+                top: 0,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("recipes")
+                theme::card_frame(ui)
+                    .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        for r in &recipes {
-                            let sel = self.install.selected.as_deref() == Some(r.id.as_str());
-                            let text = format!(
-                                "{}{}",
-                                r.name,
-                                if r.category.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("  ·  {}", r.category)
-                                }
+                        ui.set_min_height(ui.available_height());
+                        theme::segmented(
+                            ui,
+                            &mut self.show_featured,
+                            &[(false, tr("All Apps")), (true, tr("Featured"))],
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(2.0);
+                            theme::text_field(
+                                ui,
+                                &mut self.install.search,
+                                &format!("{}  Search apps", icon::MAGNIFYING_GLASS),
+                                ui.available_width() - 4.0,
                             );
-                            if ui.selectable_label(sel, text).clicked() {
-                                self.install.selected = Some(r.id.clone());
-                                self.install.installer_file = None;
-                                self.install.new_name = r.name.clone();
-                            }
-                        }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("recipes")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if recipes.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.vertical_centered(|ui| {
+                                        theme::muted(ui, tr("No matching apps"))
+                                    });
+                                }
+                                // Imported catalogues can hold thousands of apps.
+                                for r in recipes.iter().take(600) {
+                                    let sel =
+                                        self.install.selected.as_deref() == Some(r.id.as_str());
+                                    let mut sub = if r.category.is_empty() {
+                                        "App".to_string()
+                                    } else {
+                                        r.category.clone()
+                                    };
+                                    if let Some(v) = ratings::verdict(r, &self.ratings) {
+                                        sub = format!("{sub} · {}", tr(v.level.label()));
+                                    }
+                                    if recipe_row(ui, r.display_name(&lang), &r.category, &sub, sel)
+                                        .clicked()
+                                    {
+                                        self.trust_ok = false;
+                                        self.force_ok = false;
+                                        self.install.selected = Some(r.id.clone());
+                                        self.install.installer_file = None;
+                                        self.install.new_name = r.name.clone();
+                                    }
+                                }
+                            });
                     });
             });
-        egui::CentralPanel::default().show(ui, |ui| {
-            let recipe = self.install.selected.as_ref().and_then(|id| self.catalog.get(id)).cloned();
-            match (&recipe, &self.install.installer_file) {
-                (None, None) => {
-                    ui.weak("Choose an app on the left, or install an unlisted app from its installer.");
-                    return;
-                }
-                (Some(r), _) => {
-                    ui.heading(&r.name);
-                    if !r.description.is_empty() {
-                        ui.label(&r.description);
-                    }
-                    if let Some(h) = &r.homepage {
-                        ui.hyperlink(h);
-                    }
-                    if let Some(n) = &r.notes {
-                        ui.label(RichText::new(n).italics());
-                    }
-                    if let Ok(plan) = self.catalog.resolve(&r.id) {
-                        if plan.len() > 1 {
-                            ui.label(format!("Also installs: {}", plan[..plan.len() - 1].iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", ")));
+
+        egui::CentralPanel::default()
+            .frame(Frame::new())
+            .show(ui, |ui| {
+                let recipe = self
+                    .install
+                    .selected
+                    .as_ref()
+                    .and_then(|id| self.catalog.get(id))
+                    .cloned();
+                egui::ScrollArea::vertical()
+                    .id_salt("install-detail")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match (&recipe, &self.install.installer_file) {
+                            (None, None) => {
+                                if !self.found.is_empty() {
+                                    let found = self.found.clone();
+                                    theme::section(
+                                        ui,
+                                        tr("Found on this Mac"),
+                                        Some("Windows installers in your Downloads and Desktop folders."),
+                                        |ui| {
+                                            for (i, f) in found.iter().take(8).enumerate() {
+                                                if i > 0 {
+                                                    theme::divider(ui);
+                                                }
+                                                let recipe = f.recipe.as_deref().and_then(|id| self.catalog.get(id)).cloned();
+                                                ui.horizontal(|ui| {
+                                                    category_badge(ui, recipe.as_ref().map(|r| r.category.as_str()).unwrap_or(""), 30.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.label(theme::strong(f.path.file_name().unwrap_or_default().to_string_lossy()));
+                                                        ui.add_space(-6.0);
+                                                        ui.label(
+                                                            RichText::new(match &recipe {
+                                                                Some(r) => format!("{} · {:.1} MB", r.name, f.size as f64 / 1e6),
+                                                                None => format!("Unlisted · {:.1} MB", f.size as f64 / 1e6),
+                                                            })
+                                                            .size(11.5)
+                                                            .color(p.text_faint),
+                                                        );
+                                                    });
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if theme::button(ui, Kind::Secondary, None, tr("Use")).clicked() {
+                                                            self.install.selected = f.recipe.clone();
+                                                            self.install.installer_file = Some(f.path.clone());
+                                                            self.install.new_name = match &recipe {
+                                                                Some(r) => r.name.clone(),
+                                                                None => f.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                                                            };
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if theme::button(ui, Kind::Ghost, Some(icon::ARROWS_CLOCKWISE), tr("Scan Again")).clicked() {
+                                                        self.rescan_found();
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+                                    ui.add_space(12.0);
+                                }
+                                theme::card(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(40.0);
+                                        ui.label(
+                                            RichText::new(icon::PACKAGE)
+                                                .size(40.0)
+                                                .color(p.text_faint),
+                                        );
+                                        ui.label(theme::strong(tr("Choose an app")).size(16.0));
+                                        theme::muted(
+                                            ui,
+                                            "Select an app from the catalog, or choose an installer from your Mac.",
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space((ui.available_width() - 170.0).max(0.0) / 2.0);
+                                            if theme::secondary(ui, icon::FILE_PLUS, "Choose Installer…")
+                                                .clicked()
+                                            {
+                                                self.pick_installer();
+                                            }
+                                        });
+                                        ui.add_space(40.0);
+                                    });
+                                });
+                                return;
+                            }
+                            (Some(r), _) => {
+                                theme::card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        category_badge(ui, &r.category, 52.0);
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(theme::title(r.display_name(&lang)));
+                                            ui.add_space(-4.0);
+                                            ui.horizontal(|ui| {
+                                                if !r.category.is_empty() {
+                                                    theme::chip(ui, &r.category, Tone::Accent);
+                                                }
+                                                if let Some(h) = &r.homepage {
+                                                    ui.hyperlink_to(
+                                                        format!("{}  Website", icon::GLOBE),
+                                                        h,
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                    if let Some(v) = ratings::verdict(r, &self.ratings) {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            let tone = match v.level {
+                                                ratings::Level::RunsGreat | ratings::Level::RunsWell => Tone::Success,
+                                                ratings::Level::Limited => Tone::Warning,
+                                                ratings::Level::WillNotWork => Tone::Danger,
+                                                ratings::Level::Untested => Tone::Neutral,
+                                            };
+                                            theme::chip(ui, tr(v.level.label()), tone);
+                                            ui.label(RichText::new(&v.basis).size(11.5).color(p.text_faint));
+                                        });
+                                    }
+                                    if !r.description.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(r.display_description(&lang));
+                                    }
+                                    if let Some(n) = &r.install_notes {
+                                        ui.add_space(6.0);
+                                        theme::callout(ui, Tone::Neutral, icon::INFO, |ui| {
+                                            ui.label(n);
+                                        });
+                                    }
+                                    if r.is_steam_game() {
+                                        ui.add_space(6.0);
+                                        theme::callout(ui, Tone::Accent, icon::GAME_CONTROLLER, |ui| {
+                                            ui.label(format!(
+                                                "Installed through Steam (app {}). Steam is set up in the bottle first.",
+                                                r.steam_id.as_deref().unwrap_or("?")
+                                            ));
+                                        });
+                                    }
+                                    if let Some(page) = &r.download_page {
+                                        ui.add_space(4.0);
+                                        ui.hyperlink_to(format!("{}  Download page", icon::LINK), page);
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(tr("Your rating")).size(12.0).color(p.text_muted));
+                                        let mine = self.ratings.get(&r.id).map(|x| x.medal.clone());
+                                        for (medal, label) in [
+                                            ("gold", tr("Runs Great")),
+                                            ("silver", tr("Runs Well")),
+                                            ("bronze", tr("Runs With Problems")),
+                                            ("knownnottowork", tr("Will Not Install")),
+                                        ] {
+                                            let kind = if mine.as_deref() == Some(medal) { Kind::Secondary } else { Kind::Ghost };
+                                            if theme::button(ui, kind, None, label).clicked() {
+                                                let rt = self
+                                                    .ctx
+                                                    .runtimes
+                                                    .resolve(None, self.ctx.settings.default_runtime())
+                                                    .map(|x| x.name)
+                                                    .unwrap_or_default();
+                                                if self.ratings.rate(&r.id, medal, "", &rt).is_ok() {
+                                                    let _ = self.ratings.save(&self.ctx.settings.user_dir);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if let Some(n) = &r.notes {
+                                        ui.add_space(6.0);
+                                        theme::callout(ui, Tone::Accent, icon::INFO, |ui| {
+                                            ui.label(n);
+                                        });
+                                    }
+                                    if let Ok(plan) = self.catalog.resolve(&r.id) {
+                                        if plan.len() > 1 {
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                theme::muted(ui, tr("Also installs"));
+                                                for x in &plan[..plan.len() - 1] {
+                                                    theme::chip(ui, &x.name, Tone::Neutral);
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if let Some(i) = &r.installer {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(icon::LINK).color(p.text_faint),
+                                            );
+                                            theme::path_label(
+                                                ui,
+                                                i.url.as_deref().unwrap_or("You provide the installer"),
+                                            );
+                                        });
+                                        if i.sha256.is_none() {
+                                            ui.label(
+                                                RichText::new(
+                                                    "No pinned checksum: the download's SHA-256 is shown after it finishes.",
+                                                )
+                                                .size(11.5)
+                                                .color(p.text_faint),
+                                            );
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(icon::SHIELD_CHECK)
+                                                        .color(p.success),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Download is verified with SHA-256")
+                                                        .size(11.5)
+                                                        .color(p.text_faint),
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                            (None, Some(f)) => {
+                                theme::card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        category_badge(ui, "", 52.0);
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(theme::title("Unlisted app"));
+                                            ui.add_space(-4.0);
+                                            theme::path_label(ui, &f.display().to_string());
+                                        });
+                                    });
+                                    ui.add_space(10.0);
+                                    theme::form_row(ui, "Installer arguments", Some("Optional"), |ui| {
+                                        theme::text_field(
+                                            ui,
+                                            &mut self.install.unlisted_args,
+                                            "/S",
+                                            280.0,
+                                        );
+                                    });
+                                });
+                            }
                         }
-                    }
-                    if let Some(i) = &r.installer {
-                        ui.weak(format!("Installer: {}", i.url.as_deref().unwrap_or("you provide it")));
-                        if i.sha256.is_none() {
-                            ui.weak("No pinned checksum: the download's SHA-256 is shown after it finishes.");
-                        }
-                    }
-                }
-                (None, Some(f)) => {
-                    ui.heading("Unlisted application");
-                    ui.label(format!("Installer: {}", f.display()));
-                    ui.horizontal(|ui| {
-                        ui.label("Installer arguments");
-                        ui.text_edit_singleline(&mut self.install.unlisted_args);
+                        ui.add_space(12.0);
+
+                        theme::section(ui, tr("Destination"), None, |ui| {
+                            theme::segmented(
+                                ui,
+                                &mut self.install.new_bottle,
+                                &[(true, tr("New bottle")), (false, tr("Existing bottle"))],
+                            );
+                            ui.add_space(6.0);
+                            if self.install.new_bottle {
+                                theme::form_row(ui, "Bottle name", None, |ui| {
+                                    theme::text_field(ui, &mut self.install.new_name, "Name", 280.0);
+                                });
+                            } else {
+                                theme::form_row(ui, "Bottle", None, |ui| {
+                                    let names: Vec<String> =
+                                        self.bottles.iter().map(|b| b.name.clone()).collect();
+                                    egui::ComboBox::from_id_salt("install-target")
+                                        .width(280.0)
+                                        .selected_text(if self.install.existing.is_empty() {
+                                            "Choose a bottle"
+                                        } else {
+                                            &self.install.existing
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for n in names {
+                                                ui.selectable_value(
+                                                    &mut self.install.existing,
+                                                    n.clone(),
+                                                    n,
+                                                );
+                                            }
+                                        });
+                                });
+                            }
+                            if recipe.is_some() {
+                                theme::form_row(ui, "Installer", None, |ui| {
+                                    let label = match &self.install.installer_file {
+                                        Some(f) => f
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                        None => "Download automatically".into(),
+                                    };
+                                    ui.label(label);
+                                    if theme::button(ui, Kind::Ghost, None, "Choose File…").clicked() {
+                                        self.install.installer_file =
+                                            rfd::FileDialog::new().pick_file();
+                                    }
+                                });
+                            }
+                            let untrusted = recipe.as_ref().is_some_and(|r| {
+                                self.catalog
+                                    .resolve(&r.id)
+                                    .map(|plan| plan.iter().any(|x| x.untrusted))
+                                    .unwrap_or(r.untrusted)
+                            });
+                            let blocked = recipe.as_ref().is_some_and(|r| {
+                                matches!(
+                                    ratings::gate(r, ratings::verdict(r, &self.ratings).as_ref()),
+                                    ratings::Gate::Block(_)
+                                )
+                            });
+                            if untrusted {
+                                ui.add_space(6.0);
+                                theme::callout(ui, Tone::Warning, icon::WARNING, |ui| {
+                                    ui.label(theme::strong("Third-party recipe"));
+                                    ui.label("It was imported from a file whose signature CrossReverse cannot check.");
+                                });
+                                theme::form_row(ui, tr("I trust this recipe"), None, |ui| {
+                                    toggle(ui, &mut self.trust_ok);
+                                });
+                            }
+                            if blocked {
+                                ui.add_space(6.0);
+                                theme::callout(ui, Tone::Danger, icon::X_CIRCLE, |ui| {
+                                    ui.label(theme::strong("Reported not to work on macOS"));
+                                    ui.label("You can still try it.");
+                                });
+                                theme::form_row(ui, tr("Install anyway"), None, |ui| {
+                                    toggle(ui, &mut self.force_ok);
+                                });
+                            }
+                            ui.add_space(8.0);
+                            theme::divider(ui);
+                            ui.add_space(8.0);
+                            let ready = (if self.install.new_bottle {
+                                !self.install.new_name.trim().is_empty()
+                            } else {
+                                !self.install.existing.is_empty()
+                            }) && (!untrusted || self.trust_ok)
+                                && (!blocked || self.force_ok);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let go = ui
+                                        .add_enabled_ui(ready, |ui| {
+                                            theme::primary(ui, icon::DOWNLOAD_SIMPLE, tr("Install"))
+                                        })
+                                        .inner
+                                        .clicked();
+                                    if go {
+                                        self.start_install(recipe.as_ref());
+                                    }
+                                });
+                            });
+                        });
                     });
-                }
-            }
-            ui.add_space(8.0);
-            ui.radio_value(&mut self.install.new_bottle, true, "Into a new bottle");
-            if self.install.new_bottle {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.install.new_name);
-                });
-            }
-            ui.radio_value(&mut self.install.new_bottle, false, "Into an existing bottle");
-            if !self.install.new_bottle {
-                let names: Vec<String> = self.bottles.iter().map(|b| b.name.clone()).collect();
-                egui::ComboBox::from_id_salt("install-target").selected_text(&self.install.existing).show_ui(ui, |ui| {
-                    for n in names {
-                        ui.selectable_value(&mut self.install.existing, n.clone(), n);
-                    }
-                });
-            }
-            if recipe.is_some() {
-                ui.horizontal(|ui| {
-                    let label = match &self.install.installer_file {
-                        Some(f) => format!("Local installer: {}", f.file_name().unwrap_or_default().to_string_lossy()),
-                        None => "Download automatically".into(),
-                    };
-                    ui.label(label);
-                    if ui.small_button("Choose file…").clicked() {
-                        self.install.installer_file = rfd::FileDialog::new().pick_file();
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            let ready = if self.install.new_bottle { !self.install.new_name.trim().is_empty() } else { !self.install.existing.is_empty() };
-            if ui.add_enabled(ready, egui::Button::new(RichText::new("Install").strong())).clicked() {
-                let target = if self.install.new_bottle {
-                    Target::New { name: self.install.new_name.trim().to_string(), template: None }
-                } else {
-                    Target::Existing(self.install.existing.clone())
-                };
-                let req = InstallRequest {
-                    recipe: recipe.as_ref().map(|r| r.id.clone()),
-                    target,
-                    installer_file: self.install.installer_file.clone(),
-                    installer_args: self.install.unlisted_args.split_whitespace().map(str::to_string).collect(),
-                    skip_dependencies: false,
-                    runtime: None,
-                };
-                let title = format!("Install {}", recipe.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| self.install.new_name.clone()));
-                let catalog = self.catalog.clone();
-                self.spawn(title, move |c, log| {
-                    let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
-                    let engine = Installer::new(&launcher, &catalog);
-                    let report = engine
-                        .install(&req, &mut |p| match p {
-                            Progress::Step(m) => log.line(format!("▸ {m}")),
-                            Progress::Info(m) => log.line(m),
-                            Progress::Warning(m) => log.line(format!("warning: {m}")),
-                        })
-                        .map_err(|e| e.to_string())?;
-                    if c.store.default_name().ok().flatten().is_none() {
-                        let _ = c.store.set_default(&report.bottle);
-                    }
-                    Ok(format!("installed into '{}' ({} launchers)", report.bottle, report.launchers.created.len()))
-                });
-                self.view = View::Bottles;
-                if let Target::New { name, .. } = &req_target_name(&self.install) {
-                    self.selected = Some(name.clone());
-                }
-            }
-        });
+            });
     }
 
-    fn runtimes_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Runtimes and components");
-        if !doctor::rosetta_available() {
-            ui.colored_label(Color32::LIGHT_RED, format!("Rosetta 2 is not installed. Wine needs it on Apple silicon. Run in Terminal:  {}", doctor::ROSETTA_FIX));
+    fn start_install(&mut self, recipe: Option<&crossreverse_core::recipe::Recipe>) {
+        let target = req_target_name(&self.install);
+        let mut req = InstallRequest::new(recipe.map(|r| r.id.clone()), target.clone());
+        req.installer_file = self.install.installer_file.clone();
+        req.installer_args = self
+            .install
+            .unlisted_args
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        req.allow_untrusted = self.trust_ok;
+        req.force = self.force_ok;
+        let title = format!(
+            "Install {}",
+            recipe
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| self.install.new_name.clone())
+        );
+        let catalog = self.catalog.clone();
+        self.spawn(title, move |c, log| {
+            let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
+            let engine = Installer::new(&launcher, &catalog);
+            let report = engine
+                .install(&req, &mut |p| match p {
+                    Progress::Step(m) => log.line(format!("▸ {m}")),
+                    Progress::Info(m) => log.line(m),
+                    Progress::Warning(m) => log.line(format!("warning: {m}")),
+                })
+                .map_err(|e| e.to_string())?;
+            if c.store.default_name().ok().flatten().is_none() {
+                let _ = c.store.set_default(&report.bottle);
+            }
+            for w in &report.warnings {
+                log.line(format!("warning: {w}"));
+            }
+            for v in &report.verified {
+                log.line(format!("verified {v}"));
+            }
+            for a in &report.new_apps {
+                log.line(format!("new program: {} {}", a.display_name, a.version));
+            }
+            for g in &report.steam_pending {
+                log.line(format!("{g}: finish the download in Steam"));
+            }
+            Ok(format!(
+                "installed into '{}' ({} launchers)",
+                report.bottle,
+                report.launchers.created.len()
+            ))
+        });
+        self.activity_open = true;
+        self.view = View::Bottles;
+        self.bottle_tab = BottleTab::Programs;
+        match target {
+            Target::New { name, .. } => self.selected = Some(name),
+            Target::Existing(name) => self.selected = Some(name),
         }
-        ui.add_space(4.0);
-        let default = self.ctx.settings.default_runtime().map(str::to_string);
-        egui::Grid::new("runtimes")
-            .striped(true)
-            .num_columns(4)
+    }
+
+    // ---------- runtimes ----------
+
+    fn runtimes_view(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        theme::page_header(
+            ui,
+            tr("Runtimes"),
+            tr("Wine builds and graphics components CrossReverse can use."),
+            |ui| {
+                if theme::secondary(ui, icon::FOLDER_OPEN, tr("Add Runtime Folder…")).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let name = dir
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .replace(' ', "-");
+                        match self
+                            .ctx
+                            .runtimes
+                            .add(&name, &dir)
+                            .and_then(|_| self.ctx.runtimes.save())
+                        {
+                            Ok(()) => self.status = format!("Added runtime '{name}'"),
+                            Err(e) => self.status = e.to_string(),
+                        }
+                        self.refresh();
+                    }
+                }
+            },
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("runtimes")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                for r in self.ctx.runtimes.list() {
-                    match r {
-                        Ok(rt) => {
-                            let star = if default.as_deref() == Some(rt.name.as_str()) {
-                                "★ "
-                            } else {
-                                ""
-                            };
-                            ui.label(RichText::new(format!("{star}{}", rt.name)).strong());
-                            let mut feats = vec![rt.layout.as_str().to_string()];
-                            for (on, f) in [
-                                (rt.has_d3dmetal, "D3DMetal"),
-                                (rt.has_wined3d, "wined3d"),
-                                (rt.has_vulkan, "Vulkan"),
-                                (rt.has_winemetal, "DXMT-ready"),
-                            ] {
-                                if on {
-                                    feats.push(f.into());
+                if !doctor::rosetta_available() {
+                    let mut install = false;
+                    theme::callout(ui, Tone::Danger, icon::WARNING, |ui| {
+                        ui.label(theme::strong("Rosetta 2 is not installed"));
+                        ui.label("Wine needs it on Apple silicon. macOS asks for an administrator password if needed.");
+                        install = theme::primary(ui, icon::DOWNLOAD_SIMPLE, tr("Install Rosetta")).clicked();
+                    });
+                    if install {
+                        self.spawn("Install Rosetta 2", |_, _| {
+                            doctor::install_rosetta().map_err(|e| e.to_string())?;
+                            Ok("installed".into())
+                        });
+                        self.activity_open = true;
+                    }
+                    ui.add_space(12.0);
+                }
+
+                let default = self.ctx.settings.default_runtime().map(str::to_string);
+                theme::section(ui, tr("Wine runtimes"), None, |ui| {
+                    let list = self.ctx.runtimes.list();
+                    if list.is_empty() {
+                        theme::muted(
+                            ui,
+                            "No runtimes yet. Install Wine or the Game Porting Toolkit into /Applications, or add a folder.",
+                        );
+                    }
+                    for (i, r) in list.into_iter().enumerate() {
+                        if i > 0 {
+                            theme::divider(ui);
+                        }
+                        ui.add_space(4.0);
+                        match r {
+                            Ok(rt) => {
+                                let version = self.runtime_version(&rt);
+                                let is_default = default.as_deref() == Some(rt.name.as_str());
+                                ui.horizontal(|ui| {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                                    ui.painter()
+                                        .rect_filled(r, CornerRadius::same(10), p.accent_soft);
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        if rt.has_d3dmetal {
+                                            icon::GAME_CONTROLLER
+                                        } else {
+                                            icon::WINE
+                                        },
+                                        FontId::proportional(20.0),
+                                        p.accent,
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::strong(&rt.name).size(14.5));
+                                            if is_default {
+                                                theme::chip(ui, "Default", Tone::Accent);
+                                            }
+                                            if rt.discovered {
+                                                theme::chip(ui, "Found automatically", Tone::Neutral);
+                                            }
+                                        });
+                                        ui.add_space(-4.0);
+                                        theme::muted(
+                                            ui,
+                                            version.as_deref().unwrap_or("version unknown"),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !rt.discovered
+                                            && theme::button(ui, Kind::Ghost, Some(icon::TRASH), "")
+                                                .on_hover_text("Remove runtime")
+                                                .clicked()
+                                        {
+                                            self.ctx.runtimes.remove(&rt.name);
+                                            let _ = self.ctx.runtimes.save();
+                                            self.refresh();
+                                        }
+                                        if !is_default
+                                            && theme::button(ui, Kind::Secondary, None, "Make Default")
+                                                .clicked()
+                                        {
+                                            self.ctx.settings.file.set("Defaults", "Runtime", &rt.name);
+                                            let _ = self.ctx.settings.save();
+                                            self.refresh();
+                                        }
+                                    });
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(48.0);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    theme::chip(ui, rt.layout.as_str(), Tone::Neutral);
+                                    for (on, f) in [
+                                        (rt.has_d3dmetal, "D3DMetal"),
+                                        (rt.has_wined3d, "wined3d"),
+                                        (rt.has_vulkan, "Vulkan"),
+                                        (rt.has_winemetal, "DXMT-ready"),
+                                    ] {
+                                        if on {
+                                            theme::chip(ui, f, Tone::Success);
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(48.0);
+                                    theme::path_label(ui, &rt.root.display().to_string());
+                                });
+                            }
+                            Err((name, e)) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(icon::WARNING).size(18.0).color(p.danger));
+                                    ui.label(theme::strong(name));
+                                    ui.label(RichText::new(e.to_string()).color(p.danger));
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(12.0);
+
+                ui.columns(2, |cols| {
+                    theme::section(
+                        &mut cols[0],
+                        "Install a runtime",
+                        Some("Download or unpack a Wine build."),
+                        |ui| {
+                            theme::text_field(ui, &mut self.runtime_name, "Name, e.g. staging", f32::INFINITY);
+                            theme::text_field(
+                                ui,
+                                &mut self.runtime_source,
+                                "URL or path of a Wine archive",
+                                f32::INFINITY,
+                            );
+                            ui.add_space(4.0);
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                let ready = !self.runtime_name.is_empty()
+                                    && !self.runtime_source.is_empty();
+                                if ui
+                                    .add_enabled_ui(ready, |ui| {
+                                        theme::primary(ui, icon::DOWNLOAD_SIMPLE, "Install Runtime")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    let (n, s) =
+                                        (self.runtime_name.clone(), self.runtime_source.clone());
+                                    self.spawn(format!("Install runtime {n}"), move |mut c, log| {
+                                        let rt = provision::install_runtime(
+                                            &n,
+                                            &s,
+                                            None,
+                                            &c.settings,
+                                            &mut c.runtimes,
+                                            &mut |p| log.progress(p),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        Ok(format!("installed at {}", rt.root.display()))
+                                    });
+                                    self.activity_open = true;
+                                }
+                            });
+                        },
+                    );
+                    theme::section(
+                        &mut cols[1],
+                        tr("Graphics components"),
+                        Some("DXVK, DXMT and a newer MoltenVK. DLL hashes are checked."),
+                        |ui| {
+                            let comps = self.ctx.runtimes.components();
+                            for c in &comps {
+                                ui.horizontal(|ui| {
+                                    let (tone, tip) = match c.verify_manifest() {
+                                        Ok(Some(p)) if p.is_empty() => {
+                                            (Tone::Success, "DLL hashes match".to_string())
+                                        }
+                                        Ok(Some(p)) => (
+                                            Tone::Warning,
+                                            format!("Changed since it was added:\n{}", p.join("\n")),
+                                        ),
+                                        _ => (Tone::Neutral, "No hash manifest yet".to_string()),
+                                    };
+                                    theme::chip(ui, &c.name, tone).on_hover_text(tip);
+                                    theme::path_label(ui, &c.root.display().to_string());
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("component")
+                                    .width(90.0)
+                                    .selected_text(&self.component_name)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.component_name,
+                                            "dxvk".into(),
+                                            "dxvk",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.component_name,
+                                            "dxmt".into(),
+                                            "dxmt",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.component_name,
+                                            "moltenvk".into(),
+                                            "moltenvk",
+                                        );
+                                    });
+                                theme::text_field(
+                                    ui,
+                                    &mut self.component_source,
+                                    "URL, archive or folder",
+                                    f32::INFINITY,
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                if ui
+                                    .add_enabled_ui(!self.component_source.is_empty(), |ui| {
+                                        theme::secondary(ui, icon::DOWNLOAD_SIMPLE, "Install Component")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    let (n, s) =
+                                        (self.component_name.clone(), self.component_source.clone());
+                                    self.spawn(format!("Install {n}"), move |mut c, log| {
+                                        let comp = provision::install_component(
+                                            &n,
+                                            &s,
+                                            None,
+                                            &c.settings,
+                                            &mut c.runtimes,
+                                            &mut |p| log.progress(p),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        Ok(format!("installed at {}", comp.root.display()))
+                                    });
+                                    self.activity_open = true;
+                                }
+                            });
+                        },
+                    );
+                });
+                ui.add_space(12.0);
+
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong(tr("System check")).size(15.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, Kind::Ghost, Some(icon::ARCHIVE), tr("Create Support Bundle…"))
+                                .on_hover_text("A .zip with system information, these results and the selected bottle's logs. Nothing is uploaded.")
+                                .clicked()
+                            {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name("crossreverse-support.zip")
+                                    .save_file()
+                                {
+                                    let bottle = self.selected.clone();
+                                    self.spawn("Support bundle", move |c, _| {
+                                        support::bundle(&c.settings, &c.store, &c.runtimes, bottle.as_deref(), &dest)
+                                            .map_err(|e| e.to_string())?;
+                                        Ok(format!("saved {}", dest.display()))
+                                    });
                                 }
                             }
-                            ui.label(feats.join(", "));
-                            ui.weak(rt.root.display().to_string());
+                            if theme::button(ui, Kind::Ghost, Some(icon::ARROWS_CLOCKWISE), tr("Run Again"))
+                                .clicked()
+                            {
+                                self.doctor = doctor::run(
+                                    &self.ctx.settings,
+                                    &self.ctx.store,
+                                    &self.ctx.runtimes,
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let mut apply: Option<doctor::Fix> = None;
+                    for (i, c) in self.doctor.iter().enumerate() {
+                        if i > 0 {
+                            theme::divider(ui);
+                        }
+                        let (g, color) = match c.status {
+                            Status::Ok => (icon::CHECK_CIRCLE, p.success),
+                            Status::Warn => (icon::WARNING, p.warning),
+                            Status::Fail => (icon::X_CIRCLE, p.danger),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.0);
+                            ui.label(RichText::new(g).size(17.0).color(color));
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(170.0, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.label(theme::strong(&c.name));
+                                },
+                            );
+                            if let Some(a) = c.action.as_ref().filter(|_| c.status != Status::Ok) {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::button(ui, Kind::Secondary, Some(icon::WRENCH), tr("Fix"))
+                                        .on_hover_text(a.describe())
+                                        .clicked()
+                                    {
+                                        apply = Some(a.clone());
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&c.detail).color(p.text_muted))
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(&c.detail);
+                                    });
+                                });
+                            } else {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&c.detail).color(p.text_muted))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&c.detail);
+                            }
+                        });
+                        if let Some(f) = &c.fix {
                             ui.horizontal(|ui| {
-                                if ui.small_button("Make default").clicked() {
-                                    self.ctx.settings.file.set("Defaults", "Runtime", &rt.name);
+                                ui.add_space(30.0);
+                                ui.label(
+                                    RichText::new(format!("Fix: {f}"))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                            });
+                        }
+                    }
+                    if let Some(fix) = apply {
+                        self.spawn(fix.describe(), move |mut c, _| {
+                            doctor::apply(&fix, &mut c.settings, &c.store, &c.runtimes)
+                                .map_err(|e| e.to_string())
+                        });
+                        self.activity_open = true;
+                    }
+                });
+                ui.add_space(12.0);
+            });
+    }
+
+    // ---------- settings ----------
+
+    fn settings_view(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui);
+        theme::page_header(
+            ui,
+            tr("Settings"),
+            tr("Preferences for CrossReverse."),
+            |_| {},
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::section(ui, tr("Interface"), None, |ui| {
+                    theme::form_row(ui, tr("Language"), Some("Recipe names follow it when translated"), |ui| {
+                        let cur = self.ctx.settings.language().map(str::to_string);
+                        let shown = match &cur {
+                            Some(c) => i18n::LANGUAGES
+                                .iter()
+                                .find(|(l, _)| l == c)
+                                .map(|(_, n)| n.to_string())
+                                .unwrap_or(c.clone()),
+                            None => tr("System default").to_string(),
+                        };
+                        egui::ComboBox::from_id_salt("language")
+                            .width(280.0)
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(cur.is_none(), tr("System default")).clicked() {
+                                    self.ctx.settings.file.set("Interface", "Language", "system");
                                     let _ = self.ctx.settings.save();
-                                    self.refresh();
+                                    i18n::set_language(None);
                                 }
-                                if !rt.discovered && ui.small_button("Remove").clicked() {
-                                    self.ctx.runtimes.remove(&rt.name);
-                                    let _ = self.ctx.runtimes.save();
-                                    self.refresh();
+                                for (code, native) in i18n::LANGUAGES {
+                                    if ui
+                                        .selectable_label(cur.as_deref() == Some(*code), *native)
+                                        .clicked()
+                                    {
+                                        self.ctx.settings.file.set("Interface", "Language", code);
+                                        let _ = self.ctx.settings.save();
+                                        i18n::set_language(Some(code));
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.add_space(12.0);
+                theme::section(ui, tr("Storage"), None, |ui| {
+                    for (label, path) in [
+                        ("Data folder", self.ctx.settings.user_dir.clone()),
+                        ("Launchers folder", self.ctx.settings.launchers_dir()),
+                    ] {
+                        theme::form_row(ui, label, None, |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::icon_button(ui, icon::ARROW_SQUARE_OUT, "Show in Finder")
+                                    .clicked()
+                                {
+                                    let _ = std::fs::create_dir_all(&path);
+                                    let _ = Command::new("/usr/bin/open").arg(&path).spawn();
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    theme::path_label(ui, &path.display().to_string());
+                                });
+                            });
+                        });
+                        if label == "Data folder" {
+                            theme::divider(ui);
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                theme::section(ui, tr("New bottles"), None, |ui| {
+                    theme::form_row(
+                        ui,
+                        "Default template",
+                        Some("Used when you create a bottle"),
+                        |ui| {
+                            let cur = self.ctx.settings.default_template().to_string();
+                            let cur_label = template::TEMPLATES
+                                .iter()
+                                .find(|t| t.id == cur)
+                                .map(|t| t.description.to_string())
+                                .unwrap_or(cur.clone());
+                            egui::ComboBox::from_id_salt("default-template")
+                                .width(280.0)
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for t in template::TEMPLATES {
+                                        if ui.selectable_label(cur == t.id, t.description).clicked()
+                                        {
+                                            self.ctx.settings.file.set(
+                                                "Defaults",
+                                                "Template",
+                                                t.id,
+                                            );
+                                            let _ = self.ctx.settings.save();
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                });
+                ui.add_space(12.0);
+                theme::section(ui, tr("Updates"), None, |ui| {
+                    theme::form_row(ui, "Version", None, |ui| {
+                        ui.label(format!("CrossReverse {}", update::CURRENT_VERSION));
+                    });
+                    theme::divider(ui);
+                    theme::form_row(ui, "Update feed", Some("A JSON feed URL"), |ui| {
+                        theme::text_field(ui, &mut self.feed_url, "https://…/latest.json", 320.0);
+                        if theme::button(ui, Kind::Secondary, None, "Save").clicked() {
+                            self.ctx
+                                .settings
+                                .file
+                                .set("Updates", "FeedURL", self.feed_url.trim());
+                            let _ = self.ctx.settings.save();
+                            self.status = "Saved update feed".into();
+                        }
+                        if theme::button(ui, Kind::Ghost, Some(icon::ARROWS_CLOCKWISE), "Check Now")
+                            .clicked()
+                        {
+                            let feed = self.feed_url.trim().to_string();
+                            self.spawn("Check for updates", move |_, _| {
+                                match update::check(&feed) {
+                                    Ok(None) => Ok(format!(
+                                        "CrossReverse {} is up to date",
+                                        update::CURRENT_VERSION
+                                    )),
+                                    Ok(Some(i)) => {
+                                        Ok(format!("version {} is available: {}", i.version, i.url))
+                                    }
+                                    Err(e) => Err(e.to_string()),
                                 }
                             });
                         }
-                        Err((name, e)) => {
-                            ui.label(RichText::new(name).strong());
-                            ui.colored_label(Color32::LIGHT_RED, e.to_string());
-                            ui.label("");
-                            ui.label("");
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Add runtime folder…").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    let name = dir
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .replace(' ', "-");
-                    match self
-                        .ctx
-                        .runtimes
-                        .add(&name, &dir)
-                        .and_then(|_| self.ctx.runtimes.save())
-                    {
-                        Ok(()) => self.status = format!("Added runtime '{name}'"),
-                        Err(e) => self.status = e.to_string(),
-                    }
-                    self.refresh();
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.runtime_name)
-                    .hint_text("name")
-                    .desired_width(120.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.runtime_source)
-                    .hint_text("URL or archive path of a Wine build")
-                    .desired_width(360.0),
-            );
-            if ui.button("Install runtime").clicked()
-                && !self.runtime_name.is_empty()
-                && !self.runtime_source.is_empty()
-            {
-                let (n, s) = (self.runtime_name.clone(), self.runtime_source.clone());
-                self.spawn(format!("Install runtime {n}"), move |mut c, log| {
-                    let rt = provision::install_runtime(
-                        &n,
-                        &s,
-                        None,
-                        &c.settings,
-                        &mut c.runtimes,
-                        &mut |p| log.progress(p),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(format!("installed at {}", rt.root.display()))
-                });
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new("Graphics components (DXVK, DXMT)").strong());
-        for c in self.ctx.runtimes.components() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&c.name).strong());
-                ui.weak(c.root.display().to_string());
-            });
-        }
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("component")
-                .selected_text(&self.component_name)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.component_name, "dxvk".into(), "dxvk");
-                    ui.selectable_value(&mut self.component_name, "dxmt".into(), "dxmt");
-                });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.component_source)
-                    .hint_text("URL, archive or folder")
-                    .desired_width(320.0),
-            );
-            if ui.button("Install component").clicked() && !self.component_source.is_empty() {
-                let (n, s) = (self.component_name.clone(), self.component_source.clone());
-                self.spawn(format!("Install {n}"), move |mut c, log| {
-                    let comp = provision::install_component(
-                        &n,
-                        &s,
-                        None,
-                        &c.settings,
-                        &mut c.runtimes,
-                        &mut |p| log.progress(p),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(format!("installed at {}", comp.root.display()))
-                });
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("System check").strong());
-            if ui.small_button("Run again").clicked() {
-                self.doctor = doctor::run(&self.ctx.settings, &self.ctx.store, &self.ctx.runtimes);
-            }
-        });
-        for c in &self.doctor {
-            let (tag, color) = match c.status {
-                Status::Ok => ("✔", Color32::from_rgb(90, 190, 110)),
-                Status::Warn => ("⚠", Color32::from_rgb(230, 180, 60)),
-                Status::Fail => ("✖", Color32::LIGHT_RED),
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, tag);
-                ui.label(RichText::new(&c.name).strong());
-                ui.label(&c.detail);
-            });
-            if let Some(f) = &c.fix {
-                ui.weak(format!("    fix: {f}"));
-            }
-        }
-    }
-
-    fn settings_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
-        egui::Grid::new("settings")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Data folder");
-                ui.horizontal(|ui| {
-                    ui.monospace(self.ctx.settings.user_dir.display().to_string());
-                    if ui.small_button("Show").clicked() {
-                        let _ = std::fs::create_dir_all(&self.ctx.settings.user_dir);
-                        let _ = Command::new("/usr/bin/open")
-                            .arg(&self.ctx.settings.user_dir)
-                            .spawn();
-                    }
-                });
-                ui.end_row();
-                ui.label("Launchers folder");
-                ui.monospace(self.ctx.settings.launchers_dir().display().to_string());
-                ui.end_row();
-                ui.label("Default template");
-                let cur = self.ctx.settings.default_template().to_string();
-                egui::ComboBox::from_id_salt("default-template")
-                    .selected_text(&cur)
-                    .show_ui(ui, |ui| {
-                        for t in template::TEMPLATES {
-                            if ui
-                                .selectable_label(
-                                    cur == t.id,
-                                    format!("{} ({})", t.id, t.description),
-                                )
-                                .clicked()
-                            {
-                                self.ctx.settings.file.set("Defaults", "Template", t.id);
-                                let _ = self.ctx.settings.save();
-                            }
-                        }
                     });
-                ui.end_row();
-                ui.label("Update feed");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.feed_url)
-                            .hint_text("https://…/latest.json")
-                            .desired_width(320.0),
-                    );
-                    if ui.button("Save").clicked() {
-                        self.ctx
+                    theme::divider(ui);
+                    theme::form_row(ui, tr("Check for app updates at launch"), None, |ui| {
+                        let mut auto = self
+                            .ctx
                             .settings
                             .file
-                            .set("Updates", "FeedURL", self.feed_url.trim());
-                        let _ = self.ctx.settings.save();
-                    }
-                    if ui.button("Check now").clicked() {
-                        let feed = self.feed_url.trim().to_string();
-                        self.spawn("Check for updates", move |_, _| {
-                            match update::check(&feed) {
-                                Ok(None) => Ok(format!(
-                                    "CrossReverse {} is up to date",
-                                    update::CURRENT_VERSION
-                                )),
-                                Ok(Some(i)) => {
-                                    Ok(format!("version {} is available: {}", i.version, i.url))
-                                }
-                                Err(e) => Err(e.to_string()),
+                            .get_bool("Updates", "AutoCheck")
+                            .unwrap_or(false);
+                        if toggle(ui, &mut auto).changed() {
+                            self.ctx
+                                .settings
+                                .file
+                                .set("Updates", "AutoCheck", if auto { "on" } else { "off" });
+                            let _ = self.ctx.settings.save();
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                theme::section(
+                    ui,
+                    tr("Recipes"),
+                    Some("A feed of install recipes: a TOML bundle or a CrossTie catalogue."),
+                    |ui| {
+                        theme::form_row(ui, tr("Recipe feed"), Some("URL"), |ui| {
+                            theme::text_field(
+                                ui,
+                                &mut self.recipe_feed_url,
+                                "https://…/recipes.toml",
+                                320.0,
+                            );
+                            if theme::button(ui, Kind::Secondary, None, tr("Save")).clicked() {
+                                self.ctx.settings.file.set(
+                                    feed::SECTION,
+                                    "FeedURL",
+                                    self.recipe_feed_url.trim(),
+                                );
+                                let _ = self.ctx.settings.save();
+                                self.status = "Saved recipe feed".into();
                             }
                         });
-                    }
+                        theme::divider(ui);
+                        let last = match feed::last_updated(&self.ctx.settings) {
+                            Some(t) => format!("Last updated at unix time {t}"),
+                            None => "Never updated".into(),
+                        };
+                        theme::form_row(ui, tr("Update automatically"), Some(&last), |ui| {
+                            let mut auto = feed::auto_update(&self.ctx.settings);
+                            if toggle(ui, &mut auto).changed() {
+                                self.ctx.settings.file.set(
+                                    feed::SECTION,
+                                    "AutoUpdate",
+                                    if auto { "on" } else { "off" },
+                                );
+                                let _ = self.ctx.settings.save();
+                            }
+                            ui.add_space(8.0);
+                            if theme::button(ui, Kind::Ghost, Some(icon::ARROWS_CLOCKWISE), tr("Update Now"))
+                                .clicked()
+                            {
+                                self.spawn("Update recipes", |mut c, log| {
+                                    let r = feed::update(&mut c.settings, &mut |p| log.progress(p))
+                                        .map_err(|e| e.to_string())?;
+                                    c.settings.save().map_err(|e| e.to_string())?;
+                                    Ok(format!("{} recipes", r.recipes))
+                                });
+                            }
+                        });
+                    },
+                );
+                ui.add_space(12.0);
+                theme::section(ui, tr("Security"), None, |ui| {
+                    theme::form_row(
+                        ui,
+                        tr("Antivirus command"),
+                        Some("Scans each installer first; %f is the file"),
+                        |ui| {
+                            theme::text_field(
+                                ui,
+                                &mut self.av_command,
+                                "/opt/homebrew/bin/clamscan --no-summary %f",
+                                320.0,
+                            );
+                            if theme::button(ui, Kind::Secondary, None, tr("Save")).clicked() {
+                                let sec = crossreverse_core::security::SECTION;
+                                if self.av_command.trim().is_empty() {
+                                    self.ctx.settings.file.remove(sec, "AntiVirusCommand");
+                                    self.ctx.settings.file.remove(sec, "AntiVirusScan");
+                                } else {
+                                    self.ctx.settings.file.set(
+                                        sec,
+                                        "AntiVirusCommand",
+                                        self.av_command.trim(),
+                                    );
+                                    self.ctx.settings.file.set(sec, "AntiVirusScan", "on");
+                                }
+                                let _ = self.ctx.settings.save();
+                                self.status = "Saved antivirus command".into();
+                            }
+                        },
+                    );
+                    theme::divider(ui);
+                    theme::form_row(
+                        ui,
+                        tr("crossreverse:// links"),
+                        Some("One-click installs from web pages; each link asks first"),
+                        |ui| {
+                            if theme::button(ui, Kind::Secondary, Some(icon::LINK), tr("Install Link Handler"))
+                                .clicked()
+                            {
+                                let app = self
+                                    .ctx
+                                    .settings
+                                    .launchers_dir()
+                                    .join(urlscheme::HANDLER_APP);
+                                match urlscheme::install_handler(&cli_executable(), &app) {
+                                    Ok(()) => self.status = format!("Installed {}", app.display()),
+                                    Err(e) => self.status = e.to_string(),
+                                }
+                            }
+                        },
+                    );
                 });
-                ui.end_row();
-                ui.label("Version");
-                ui.label(format!("CrossReverse {}", update::CURRENT_VERSION));
-                ui.end_row();
+                ui.add_space(12.0);
+                theme::section(
+                    ui,
+                    tr("Customization"),
+                    Some("Folders inside the data folder that CrossReverse reads."),
+                    |ui| {
+                        for (dir, what) in [
+                            ("recipes/", "Your own install recipes; they override built-ins with the same id"),
+                            ("compat.d/", "Compatibility rules applied to matching programs"),
+                            ("scripts.d/", "Hook scripts run on create, upgrade, install and delete"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(110.0, 22.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(dir).monospace().color(p.accent));
+                                    },
+                                );
+                                theme::muted(ui, what);
+                            });
+                        }
+                    },
+                );
+                ui.add_space(12.0);
             });
-        ui.add_space(10.0);
-        ui.weak("Recipes: built-in ones plus your own in the data folder's recipes/ directory. Compatibility rules go in compat.d/, hook scripts in scripts.d/.");
     }
 
     // ---------- dialogs ----------
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(form) = &mut self.new_bottle {
-            let mut open = true;
-            let mut create = false;
-            egui::Window::new("New bottle")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    egui::Grid::new("nb").num_columns(2).show(ui, |ui| {
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut form.name);
-                        ui.end_row();
-                        ui.label("Template");
-                        egui::ComboBox::from_id_salt("nb-template")
-                            .selected_text(&form.template)
-                            .show_ui(ui, |ui| {
-                                for t in template::TEMPLATES {
-                                    ui.selectable_value(
-                                        &mut form.template,
-                                        t.id.to_string(),
-                                        format!("{} ({})", t.id, t.description),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-                        ui.label("Runtime");
-                        let shown = if form.runtime.is_empty() {
-                            "default".to_string()
+        if let Some(mut form) = self.new_bottle.take() {
+            let mut create = std::mem::take(&mut self.auto_create);
+            let mut cancel = false;
+            let runtimes: Vec<String> = self
+                .ctx
+                .runtimes
+                .list()
+                .into_iter()
+                .flatten()
+                .map(|r| r.name)
+                .collect();
+            let default_rt = self
+                .ctx
+                .settings
+                .default_runtime()
+                .unwrap_or("none")
+                .to_string();
+            let m = modal(ctx, "new-bottle", |ui| {
+                dialog_title(
+                    ui,
+                    icon::PLUS,
+                    "New Bottle",
+                    "A fresh, self-contained Windows environment.",
+                );
+                theme::form_row(ui, "Name", None, |ui| {
+                    theme::text_field(ui, &mut form.name, "My Windows Apps", 260.0).request_focus();
+                });
+                theme::form_row(ui, "Windows", None, |ui| {
+                    let cur = template::TEMPLATES
+                        .iter()
+                        .find(|t| t.id == form.template)
+                        .map(|t| t.description.to_string())
+                        .unwrap_or(form.template.clone());
+                    egui::ComboBox::from_id_salt("nb-template")
+                        .width(260.0)
+                        .selected_text(cur)
+                        .show_ui(ui, |ui| {
+                            for t in template::TEMPLATES {
+                                ui.selectable_value(
+                                    &mut form.template,
+                                    t.id.to_string(),
+                                    t.description,
+                                );
+                            }
+                        });
+                });
+                theme::form_row(ui, "Runtime", None, |ui| {
+                    egui::ComboBox::from_id_salt("nb-runtime")
+                        .width(260.0)
+                        .selected_text(if form.runtime.is_empty() {
+                            format!("Default ({default_rt})")
                         } else {
                             form.runtime.clone()
-                        };
-                        egui::ComboBox::from_id_salt("nb-runtime")
-                            .selected_text(shown)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut form.runtime, String::new(), "default");
-                                for r in self.ctx.runtimes.list().into_iter().flatten() {
-                                    ui.selectable_value(&mut form.runtime, r.name.clone(), r.name);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label("Description");
-                        ui.text_edit_singleline(&mut form.description);
-                        ui.end_row();
-                    });
-                    create = ui
-                        .add_enabled(!form.name.trim().is_empty(), egui::Button::new("Create"))
-                        .clicked()
-                        || std::mem::take(&mut self.auto_create);
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut form.runtime,
+                                String::new(),
+                                format!("Default ({default_rt})"),
+                            );
+                            for r in &runtimes {
+                                ui.selectable_value(&mut form.runtime, r.clone(), r);
+                            }
+                        });
                 });
+                theme::form_row(ui, "Description", Some("Optional"), |ui| {
+                    theme::text_field(ui, &mut form.description, "", 260.0);
+                });
+                dialog_footer(ui, |ui| {
+                    let ok = !form.name.trim().is_empty();
+                    create |= ui
+                        .add_enabled_ui(ok, |ui| theme::primary(ui, icon::CHECK, "Create"))
+                        .inner
+                        .clicked()
+                        || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = theme::button(ui, Kind::Secondary, None, "Cancel").clicked();
+                });
+            });
             if create {
                 let (name, tpl, rt, desc) = (
                     form.name.trim().to_string(),
@@ -1325,6 +3142,7 @@ impl App {
                     form.description.clone(),
                 );
                 self.selected = Some(name.clone());
+                self.view = View::Bottles;
                 self.spawn(format!("Create bottle {name}"), move |c, log| {
                     let t = template::find(&tpl).map_err(|e| e.to_string())?;
                     log.line(format!("Initialising {} prefix…", t.description));
@@ -1343,43 +3161,62 @@ impl App {
                     }
                     Ok(format!("created at {}", b.path.display()))
                 });
-                self.new_bottle = None;
-            } else if !open {
-                self.new_bottle = None;
+            } else if !(cancel || m.should_close()) {
+                self.new_bottle = Some(form);
             }
         }
 
-        if let Some(form) = &mut self.run_form {
-            let mut open = true;
+        if let Some(mut form) = self.run_form.take() {
             let mut run = false;
-            egui::Window::new(format!("Run in {}", form.bottle))
-                .collapsible(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut form.program)
-                                .hint_text("program.exe or C:\\path\\app.exe")
-                                .desired_width(320.0),
-                        );
-                        if ui.button("Browse…").clicked() {
-                            if let Some(f) = rfd::FileDialog::new()
-                                .add_filter("Windows programs", &["exe", "msi", "bat", "lnk"])
-                                .pick_file()
-                            {
-                                form.program = f.to_string_lossy().into_owned();
-                            }
+            let mut cancel = false;
+            let m = modal(ctx, "run-form", |ui| {
+                dialog_title(
+                    ui,
+                    icon::PLAY,
+                    tr("Run Program"),
+                    &format!("Start a Windows program in “{}”.", form.bottle),
+                );
+                theme::form_row(ui, "Program", None, |ui| {
+                    theme::text_field(ui, &mut form.program, "app.exe or C:\\path\\app.exe", 230.0)
+                        .request_focus();
+                    if theme::button(ui, Kind::Secondary, None, "Browse…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("Windows programs", &["exe", "msi", "bat", "lnk"])
+                            .pick_file()
+                        {
+                            form.program = f.to_string_lossy().into_owned();
                         }
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.args)
-                            .hint_text("arguments")
-                            .desired_width(320.0),
-                    );
-                    run = ui
-                        .add_enabled(!form.program.trim().is_empty(), egui::Button::new("Run"))
-                        .clicked();
+                    }
                 });
+                theme::form_row(ui, tr("Arguments"), Some("Optional"), |ui| {
+                    theme::text_field(ui, &mut form.args, "", 320.0);
+                });
+                theme::form_row(ui, tr("Debug log"), Some("Records Wine's messages"), |ui| {
+                    egui::ComboBox::from_id_salt("run-debug")
+                        .width(220.0)
+                        .selected_text(if form.debug.is_empty() {
+                            "Off".to_string()
+                        } else {
+                            form.debug.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut form.debug, String::new(), "Off");
+                            for (n, d, _) in logs::PRESETS {
+                                ui.selectable_value(&mut form.debug, n.to_string(), *n)
+                                    .on_hover_text(*d);
+                            }
+                        });
+                });
+                dialog_footer(ui, |ui| {
+                    let ok = !form.program.trim().is_empty();
+                    run = ui
+                        .add_enabled_ui(ok, |ui| theme::primary(ui, icon::PLAY, "Run"))
+                        .inner
+                        .clicked()
+                        || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = theme::button(ui, Kind::Secondary, None, "Cancel").clicked();
+                });
+            });
             if run {
                 let bottle = form.bottle.clone();
                 let program = form.program.trim().to_string();
@@ -1394,7 +3231,8 @@ impl App {
                         args,
                     }
                 };
-                self.launch(
+                let preset = (!form.debug.is_empty()).then(|| form.debug.clone());
+                self.launch_with(
                     &bottle,
                     mode,
                     false,
@@ -1405,58 +3243,100 @@ impl App {
                             .unwrap_or_default()
                             .to_string_lossy()
                     ),
+                    preset,
                 );
-                self.run_form = None;
-            } else if !open {
-                self.run_form = None;
+            } else if !(cancel || m.should_close()) {
+                self.run_form = Some(form);
             }
         }
 
         if let Some(name) = self.confirm_delete.clone() {
-            let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
-                ui.heading(format!("Delete '{name}'?"));
-                ui.label("The bottle and everything installed in it move to the Trash. Its launchers are removed.");
-                let mut close = false;
+            let mut close = false;
+            let m = modal(ctx, "confirm-delete", |ui| {
+                let p = Palette::of(ui);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                    if ui.button(RichText::new("Move to Trash").color(Color32::LIGHT_RED)).clicked() {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(10),
+                        p.danger.gamma_multiply(0.15),
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        icon::TRASH,
+                        FontId::proportional(20.0),
+                        p.danger,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(theme::strong(format!("Delete “{name}”?")).size(17.0));
+                        ui.add_space(-4.0);
+                        theme::muted(
+                            ui,
+                            "The bottle and everything installed in it move to the Trash.\nIts launchers are removed.",
+                        );
+                    });
+                });
+                dialog_footer(ui, |ui| {
+                    if theme::button(ui, Kind::Danger, Some(icon::TRASH), "Move to Trash").clicked()
+                    {
                         let n = name.clone();
                         self.spawn(format!("Delete {n}"), move |c, _| {
                             let b = c.store.open(Some(&n)).map_err(|e| e.to_string())?;
-                            let _ = crossreverse_core::hooks::run(&c.settings.user_dir, &b.path, &b.name, "pre-delete", &[]);
+                            let _ = crossreverse_core::hooks::run(
+                                &c.settings.user_dir,
+                                &b.path,
+                                &b.name,
+                                "pre-delete",
+                                &[],
+                            );
                             desktop::remove_all_launchers(&b).map_err(|e| e.to_string())?;
-                            let trash = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".Trash");
+                            let trash = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                                .join(".Trash");
                             let dest = c.store.trash(&n, &trash).map_err(|e| e.to_string())?;
                             Ok(format!("moved to {}", dest.display()))
                         });
                         close = true;
                     }
+                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                        close = true;
+                    }
                 });
-                close
             });
-            if modal.inner || modal.should_close() {
+            if close || m.should_close() {
                 self.confirm_delete = None;
             }
         }
 
-        for (kind, slot) in [("Rename", 0), ("Duplicate", 1)] {
-            let pair = if slot == 0 {
-                self.rename.clone()
+        for slot in 0..2 {
+            let (kind, glyph) = if slot == 0 {
+                ("Rename", icon::PENCIL_SIMPLE)
             } else {
-                self.copy.clone()
+                ("Duplicate", icon::COPY)
+            };
+            let pair = if slot == 0 {
+                self.rename.take()
+            } else {
+                self.copy.take()
             };
             let Some((from, mut to)) = pair else { continue };
-            let mut open = true;
             let mut go = false;
-            egui::Window::new(format!("{kind} '{from}'"))
-                .collapsible(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut to);
-                    go = ui.button(kind).clicked();
+            let mut cancel = false;
+            let m = modal(ctx, kind, |ui| {
+                dialog_title(ui, glyph, &format!("{kind} Bottle"), &format!("“{from}”"));
+                theme::form_row(ui, "New name", None, |ui| {
+                    theme::text_field(ui, &mut to, "", 260.0).request_focus();
                 });
+                dialog_footer(ui, |ui| {
+                    let ok = !to.trim().is_empty() && to.trim() != from;
+                    go = ui
+                        .add_enabled_ui(ok, |ui| theme::primary(ui, icon::CHECK, kind))
+                        .inner
+                        .clicked()
+                        || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = theme::button(ui, Kind::Secondary, None, "Cancel").clicked();
+                });
+            });
             if go {
                 let (f, t) = (from.clone(), to.trim().to_string());
                 if slot == 0 {
@@ -1476,47 +3356,143 @@ impl App {
                         Ok(format!("copied to '{t}'"))
                     });
                 }
-                open = false;
+            } else if !(cancel || m.should_close()) {
+                if slot == 0 {
+                    self.rename = Some((from, to));
+                } else {
+                    self.copy = Some((from, to));
+                }
             }
-            let value = open.then_some((from, to));
-            if slot == 0 {
-                self.rename = value;
-            } else {
-                self.copy = value;
+        }
+
+        if let Some(mut view) = self.log_view.take() {
+            let mut close = false;
+            let m = modal(ctx, "log-view", |ui| {
+                ui.set_width(820.0);
+                dialog_title(
+                    ui,
+                    icon::FILE_PLUS,
+                    tr("Debug log"),
+                    &view.path.file_name().unwrap_or_default().to_string_lossy(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (label, on) in [
+                        ("Errors only", &mut view.filter.errors_only),
+                        ("Hide fixme", &mut view.filter.no_fixme),
+                        ("Collapse repeats", &mut view.filter.collapse),
+                    ] {
+                        toggle(ui, on);
+                        ui.label(label);
+                        ui.add_space(8.0);
+                    }
+                    theme::text_field(
+                        ui,
+                        &mut view.grep,
+                        &format!("{}  Find", icon::MAGNIFYING_GLASS),
+                        200.0,
+                    );
+                });
+                view.filter.grep =
+                    (!view.grep.trim().is_empty()).then(|| view.grep.trim().to_string());
+                let shown = logs::filter(&view.text, &view.filter);
+                let busiest = logs::channel_summary(&view.text)
+                    .into_iter()
+                    .take(4)
+                    .map(|(c, n)| format!("{c} ({n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(
+                    RichText::new(format!(
+                        "{} lines shown · busiest channels: {}",
+                        shown.lines().count(),
+                        if busiest.is_empty() {
+                            "none".into()
+                        } else {
+                            busiest
+                        }
+                    ))
+                    .size(11.5)
+                    .color(Palette::of(ui).text_faint),
+                );
+                ui.add_space(6.0);
+                theme::card_frame(ui)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::both()
+                            .max_height(420.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut text = shown.as_str();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                    });
+                dialog_footer(ui, |ui| {
+                    if theme::primary(ui, icon::CHECK, tr("Done")).clicked() {
+                        close = true;
+                    }
+                    if theme::button(
+                        ui,
+                        Kind::Secondary,
+                        Some(icon::ARROW_SQUARE_OUT),
+                        tr("Show in Finder"),
+                    )
+                    .clicked()
+                    {
+                        let _ = Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(&view.path)
+                            .spawn();
+                    }
+                });
+            });
+            if !(close || m.should_close()) {
+                self.log_view = Some(view);
             }
         }
 
         if let Some(file) = self.dropped.clone() {
-            let mut open = true;
-            egui::Window::new("Windows program dropped")
-                .collapsible(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(file.file_name().unwrap_or_default().to_string_lossy());
-                    let names: Vec<String> = self.bottles.iter().map(|b| b.name.clone()).collect();
-                    if !names.is_empty() {
-                        ui.label("Run it in:");
-                        ui.horizontal_wrapped(|ui| {
-                            for n in names {
-                                if ui.button(&n).clicked() {
-                                    self.launch(
-                                        &n,
-                                        RunMode::Exe {
-                                            program: file.to_string_lossy().into_owned(),
-                                            args: vec![],
-                                        },
-                                        false,
-                                        format!(
-                                            "Run {}",
-                                            file.file_name().unwrap_or_default().to_string_lossy()
-                                        ),
-                                    );
-                                    self.dropped = None;
-                                }
-                            }
-                        });
+            let mut close = false;
+            let m = modal(ctx, "dropped", |ui| {
+                dialog_title(
+                    ui,
+                    icon::APP_WINDOW,
+                    &file.file_name().unwrap_or_default().to_string_lossy(),
+                    "What would you like to do with this Windows program?",
+                );
+                let names: Vec<String> = self.bottles.iter().map(|b| b.name.clone()).collect();
+                if !names.is_empty() {
+                    theme::overline(ui, "Run it in");
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for n in names {
+                        let sub = self
+                            .bottle(&n)
+                            .map(|b| pretty_winver(b.windows_version().unwrap_or("")))
+                            .unwrap_or_default();
+                        if theme::list_row(ui, &n, &sub, false, false).clicked() {
+                            self.launch(
+                                &n,
+                                RunMode::Exe {
+                                    program: file.to_string_lossy().into_owned(),
+                                    args: vec![],
+                                },
+                                false,
+                                format!(
+                                    "Run {}",
+                                    file.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                            );
+                            close = true;
+                        }
                     }
-                    if ui.button("Install it as a new app…").clicked() {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                }
+                dialog_footer(ui, |ui| {
+                    if theme::primary(ui, icon::DOWNLOAD_SIMPLE, "Install as New App…").clicked()
+                    {
                         self.install.selected = None;
                         self.install.installer_file = Some(file.clone());
                         self.install.new_bottle = true;
@@ -1526,13 +3502,272 @@ impl App {
                             .to_string_lossy()
                             .into_owned();
                         self.view = View::Install;
-                        self.dropped = None;
+                        close = true;
+                    }
+                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                        close = true;
                     }
                 });
-            if !open {
+            });
+            if close || m.should_close() {
                 self.dropped = None;
             }
         }
+    }
+}
+
+// ---------- small view helpers ----------
+
+/// Shows a centred modal dialog with the app's window styling.
+fn modal<R>(
+    ctx: &egui::Context,
+    id: &str,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let style = ctx.global_style();
+    let p = if ctx.theme() == egui::Theme::Dark {
+        theme::DARK
+    } else {
+        theme::LIGHT
+    };
+    egui::Modal::new(egui::Id::unique(("modal", id)))
+        .backdrop_color(Color32::from_black_alpha(110))
+        .frame(
+            Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(16))
+                .shadow(style.visuals.window_shadow)
+                .inner_margin(Margin::same(24)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(theme::LABEL_WIDTH + 300.0);
+            add(ui)
+        })
+}
+
+fn dialog_title(ui: &mut Ui, glyph: &str, heading: &str, subtitle: &str) {
+    let p = Palette::of(ui);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(10), p.accent_soft);
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(20.0),
+            p.accent,
+        );
+        ui.vertical(|ui| {
+            ui.label(theme::strong(heading).size(17.0));
+            ui.add_space(-4.0);
+            theme::muted(ui, subtitle);
+        });
+    });
+    ui.add_space(12.0);
+}
+
+fn dialog_footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), add);
+    });
+}
+
+/// An icon-only menu button, the same size as the ghost icon buttons.
+fn icon_menu(ui: &mut Ui, glyph: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(0.0, 6.0);
+        let button = egui::Button::new(RichText::new(glyph).size(16.0))
+            .frame_when_inactive(false)
+            .min_size(Vec2::new(theme::ICON_BUTTON, 30.0));
+        egui::containers::menu::MenuButton::from_button(button)
+            .ui(ui, |ui| {
+                ui.set_min_width(210.0);
+                add(ui)
+            })
+            .0
+            .on_hover_text(tip);
+    });
+}
+
+/// A macOS-style switch.
+fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let p = Palette::of(ui);
+    let size = Vec2::new(38.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on { p.accent } else { p.border_strong };
+    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn category_glyph(category: &str) -> &'static str {
+    // CrossTie categories look like "Games/Action Games".
+    let top = category.split('/').next().unwrap_or("");
+    match top.to_ascii_lowercase().as_str() {
+        "games" | "game" => icon::GAME_CONTROLLER,
+        "utilities" | "utility" => icon::WRENCH,
+        "productivity" | "office" => icon::PENCIL_SIMPLE,
+        "development" | "developer tools" | "programming" => icon::CODE,
+        "runtimes" | "non-applications" => icon::CPU,
+        "internet" | "web" => icon::GLOBE,
+        "" => icon::FILE_PLUS,
+        _ => icon::PACKAGE,
+    }
+}
+
+fn category_badge(ui: &mut Ui, category: &str, size: f32) {
+    let p = Palette::of(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter()
+        .rect_filled(r, CornerRadius::same((size * 0.25) as u8), p.accent_soft);
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        category_glyph(category),
+        FontId::proportional(size * 0.46),
+        p.accent,
+    );
+}
+
+fn recipe_row(
+    ui: &mut Ui,
+    name: &str,
+    category: &str,
+    subtitle: &str,
+    selected: bool,
+) -> egui::Response {
+    let p = Palette::of(ui);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
+    let fill = if selected {
+        p.accent_soft
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let badge =
+        egui::Rect::from_center_size(rect.left_center() + Vec2::new(22.0, 0.0), Vec2::splat(30.0));
+    ui.painter().rect_filled(
+        badge,
+        CornerRadius::same(8),
+        if selected { p.surface } else { p.field },
+    );
+    ui.painter().text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        category_glyph(category),
+        FontId::proportional(15.0),
+        p.accent,
+    );
+    let x = badge.right() + 10.0;
+    ui.painter().text(
+        egui::pos2(x, rect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(13.5),
+        if selected { p.accent } else { p.text },
+    );
+    ui.painter().text(
+        egui::pos2(x, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(11.5),
+        p.text_faint,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A card listing `section` entries of a bottle with remove buttons and an
+/// add row. Returns true when the bottle changed.
+#[allow(clippy::too_many_arguments)]
+fn key_value_card(
+    ui: &mut Ui,
+    heading: &str,
+    subtitle: &str,
+    b: &mut Bottle,
+    section: &str,
+    sep: &str,
+    key: (&mut String, &str),
+    val: (&mut String, &str),
+) -> bool {
+    let p = Palette::of(ui);
+    let mut changed = false;
+    theme::section(ui, heading, Some(subtitle), |ui| {
+        let entries = b.config.entries(section);
+        if entries.is_empty() {
+            ui.label(RichText::new("None").color(p.text_faint));
+        }
+        for (k, v) in entries {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{k}{sep}{v}"))
+                        .monospace()
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::icon_button(ui, icon::X, "Remove").clicked() {
+                        b.config.remove(section, &k);
+                        changed = true;
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        theme::divider(ui);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 46.0) / 2.0;
+            theme::text_field(ui, key.0, key.1, w);
+            theme::text_field(ui, val.0, val.1, w - 8.0);
+            if theme::button(ui, Kind::Secondary, Some(icon::PLUS), "")
+                .on_hover_text("Add")
+                .clicked()
+                && !key.0.trim().is_empty()
+            {
+                b.config.set(section, key.0.trim(), val.0.trim());
+                key.0.clear();
+                val.0.clear();
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+fn pretty_winver(v: &str) -> String {
+    match v {
+        "win11" => "Windows 11",
+        "win10" => "Windows 10",
+        "win81" => "Windows 8.1",
+        "win8" => "Windows 8",
+        "win7" => "Windows 7",
+        "vista" => "Windows Vista",
+        "winxp" | "winxp64" => "Windows XP",
+        "win2k" => "Windows 2000",
+        "win98" => "Windows 98",
+        "" => "Windows",
+        other => other,
+    }
+    .to_string()
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
     }
 }
 
@@ -1547,35 +3782,18 @@ fn req_target_name(f: &InstallForm) -> Target {
     }
 }
 
-/// Imports a .reg snippet into a bottle through regedit.
-fn apply_reg(c: &Ctx, bottle: &str, content: &str) -> Result<String, String> {
-    let b = c.store.open(Some(bottle)).map_err(|e| e.to_string())?;
-    let file = b.path.join("crossreverse-gui.reg");
-    std::fs::write(
-        &file,
-        format!("Windows Registry Editor Version 5.00\n\n{content}"),
-    )
-    .map_err(|e| e.to_string())?;
-    let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
-    let p = launcher
-        .prepare(
-            Some(bottle),
-            RunMode::Exe {
-                program: "regedit".into(),
-                args: vec!["/S".into(), crossreverse_core::install::z_path(&file)],
-            },
-            &LaunchOptions::default(),
-        )
-        .map_err(|e| e.to_string())?;
-    let r = launcher.execute(p).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&file);
-    r.map(|s| format!("regedit {s}"))
-}
-
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let p = Palette::of(ui);
         if self.tasks.poll() {
+            if self
+                .tasks
+                .latest()
+                .is_some_and(|(s, _, _)| s == TaskState::Failed)
+            {
+                self.activity_open = true;
+            }
             self.refresh();
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1594,35 +3812,89 @@ impl eframe::App for App {
         }
 
         egui::Panel::left("sidebar")
-            .default_size(210.0)
-            .resizable(true)
+            .exact_size(248.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
             .show(ui, |ui| self.sidebar(ui));
-        egui::Panel::bottom("activity")
-            .resizable(true)
-            .default_size(130.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Activity").strong());
-                    if !self.status.is_empty() {
-                        ui.weak(&self.status);
-                    }
-                    if self.tasks.running() > 0 {
-                        ui.spinner();
-                    }
+        egui::Panel::bottom("statusbar")
+            .exact_size(34.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show(ui, |ui| self.status_bar(ui));
+        if self.activity_open {
+            egui::Panel::bottom("activity")
+                .resizable(true)
+                .default_size(190.0)
+                .size_range(110.0..=420.0)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.sidebar)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(20, 12)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong("Activity").size(14.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::icon_button(ui, icon::X, "Hide activity").clicked() {
+                                self.activity_open = false;
+                            }
+                            if self.tasks.finished() > 0
+                                && theme::button(ui, Kind::Ghost, None, "Clear Finished").clicked()
+                            {
+                                self.tasks.clear_finished();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    self.tasks.show(ui);
                 });
-                self.tasks.show(ui);
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 32,
+                right: 32,
+                top: 0,
+                bottom: 12,
+            }))
+            .show(ui, |ui| {
+                let (_, drag) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), TITLEBAR + 8.0),
+                    Sense::drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if let Some(e) = &self.load_error {
+                    theme::callout(ui, Tone::Danger, icon::WARNING, |ui| {
+                        ui.label(format!("Could not load settings: {e}"));
+                    });
+                    ui.add_space(10.0);
+                }
+                match self.view {
+                    View::Bottles => self.bottles_view(ui),
+                    View::Install => self.install_view(ui),
+                    View::Runtimes => self.runtimes_view(ui),
+                    View::Settings => self.settings_view(ui),
+                }
             });
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(e) = &self.load_error {
-                ui.colored_label(Color32::LIGHT_RED, format!("Could not load settings: {e}"));
-            }
-            match self.view {
-                View::Bottles => self.bottles_view(ui),
-                View::Install => self.install_view(ui),
-                View::Runtimes => self.runtimes_view(ui),
-                View::Settings => self.settings_view(ui),
-            }
-        });
         self.dialogs(&ctx);
 
         self.frames += 1;

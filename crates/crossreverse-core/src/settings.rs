@@ -64,7 +64,28 @@ impl Settings {
         if !roots.contains(&default) {
             roots.push(default);
         }
+        // Published (managed) bottles shared by all users come last, so a
+        // user's private copy shadows them. Off for portable/test setups.
+        if std::env::var_os("CROSSREVERSE_HOME").is_none()
+            && self
+                .file
+                .get_bool("Paths", "ManagedBottles")
+                .unwrap_or(true)
+        {
+            for r in crate::maintenance::managed_roots() {
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+        }
         roots
+    }
+
+    /// GUI language (`[Interface] Language`), e.g. "de"; `None` = system.
+    pub fn language(&self) -> Option<&str> {
+        self.file
+            .get("Interface", "Language")
+            .filter(|s| !s.is_empty() && *s != "system")
     }
 
     /// Where launcher `.app` bundles go: `[Paths] LaunchersDir`, else

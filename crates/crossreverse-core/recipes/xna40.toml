@@ -1,0 +1,12 @@
+id = "xna40"
+name = "Microsoft XNA Framework 4.0 Redistributable"
+category = "Runtimes"
+component = true
+description = "Runtime for games made with XNA Game Studio 4.0 (many indie games from 2010-2014)."
+dependencies = ["dotnet48"]
+
+[installer]
+url = "https://download.microsoft.com/download/A/C/2/AC2C903B-E6E8-42C2-9FD7-BEBAC362A930/xnafx40_redist.msi"
+sha256 = "47260420773a20443fb1e38a89b7f39c5237a80a842de598e6c8f7f90a3bbd6d"
+kind = "msi"
+args = ["/qn"]

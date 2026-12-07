@@ -1,0 +1,13 @@
+id = "vcrun2019"
+name = "Microsoft Visual C++ 2015-2019 Redistributable (x64)"
+category = "Runtimes"
+component = true
+description = "The 2019 build of the 64-bit C/C++ runtime, for installers that check for it by name."
+homepage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
+notes = "Microsoft's permanent link; no checksum pinned because the file is updated in place."
+
+[installer]
+url = "https://aka.ms/vs/16/release/vc_redist.x64.exe"
+file_name = "vc_redist_2019.x64.exe"
+args = ["/install", "/quiet", "/norestart"]
+ok_exit_codes = [0, 3010, 1638]

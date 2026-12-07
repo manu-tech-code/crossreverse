@@ -1,0 +1,2 @@
+#!/bin/bash
+echo "wineserver $* | PREFIX=$WINEPREFIX" >> "$GAMEPORT_HOME/calls.log"

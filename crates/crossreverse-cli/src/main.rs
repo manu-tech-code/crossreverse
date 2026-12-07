@@ -14,7 +14,10 @@ use crossreverse_core::install::{InstallRequest, Installer, Progress, Target};
 use crossreverse_core::launcher::{cli_executable, PreparedLaunch};
 use crossreverse_core::recipe::{Catalog, Recipe};
 use crossreverse_core::settings::user_dir;
-use crossreverse_core::{doctor, provision, update};
+use crossreverse_core::{
+    crosstie, detect, doctor, feed, logs, maintenance, panels, provision, ratings, support, update,
+    urlscheme,
+};
 use crossreverse_core::{
     template, BottleStore, GraphicsBackend, LaunchOptions, Launcher, RunMode, RuntimeRegistry,
     Settings,
@@ -71,6 +74,9 @@ enum Cmd {
         /// Wait for programs to exit instead of killing them.
         #[arg(long)]
         wait: bool,
+        /// Kill everything at once (SIGKILL), for hung programs.
+        #[arg(long, conflicts_with = "wait")]
+        force: bool,
     },
     /// Print the environment a launch in this bottle would use.
     Env {
@@ -104,12 +110,55 @@ enum Cmd {
         no_deps: bool,
         #[arg(long)]
         runtime: Option<String>,
+        /// Allow recipes imported from third-party files.
+        #[arg(long)]
+        trust: bool,
+        /// Install even if the app is rated "will not work".
+        #[arg(long)]
+        force: bool,
+        /// Use the newest matching installer found in ~/Downloads (or a
+        /// mounted install disc) instead of downloading.
+        #[arg(long, conflicts_with = "installer")]
+        detect: bool,
+        /// Install a Steam game by its Steam app id (no recipe needed).
+        #[arg(long, conflicts_with_all = ["recipe", "installer"])]
+        steam: Option<String>,
     },
+    /// Find Windows installers in ~/Downloads and install discs in /Volumes.
+    Detect {
+        /// Only look this many days back in Downloads (0 = no limit).
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+    },
+    /// Debug logs: list, view and filter.
+    #[command(subcommand)]
+    Logs(LogsCmd),
+    /// Collect a support bundle (.zip) to attach to a bug report.
+    Support {
+        #[arg(short, long)]
+        bottle: Option<String>,
+        /// Output file (default: ~/Desktop/crossreverse-support.zip).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Handle a crossreverse:// link (asks before acting).
+    OpenUrl {
+        url: String,
+        /// Do not ask (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Install the helper app that opens crossreverse:// links.
+    UrlHandler,
     /// Per-app compatibility rules.
     #[command(subcommand)]
     Compat(CompatCmd),
     /// Check Rosetta, runtimes, D3DMetal, components and bottles.
-    Doctor,
+    Doctor {
+        /// Apply the fixes doctor knows how to make.
+        #[arg(long)]
+        fix: bool,
+    },
     /// Check for and download app updates.
     #[command(subcommand)]
     Update(UpdateCmd),
@@ -121,11 +170,84 @@ enum RecipesCmd {
     List {
         #[arg(long)]
         all: bool,
+        /// Only featured apps.
+        #[arg(long)]
+        featured: bool,
+    },
+    /// Convert a CrossTie file (.tie/.c4p) into recipes.
+    Import {
+        file: PathBuf,
+        /// Name for the recipe file (default: the file name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Mark the imported recipes as trusted (no prompt at install time).
+        #[arg(long)]
+        trust: bool,
+    },
+    /// Download the configured recipe feed now.
+    Update,
+    /// Set the recipe feed URL and automatic updates.
+    Feed {
+        url: Option<String>,
+        /// Automatic daily updates: on or off.
+        #[arg(long)]
+        auto: Option<String>,
+    },
+    /// Rate how well an app works: gold, silver, bronze or broken.
+    Rate {
+        id: String,
+        medal: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Also send it to the rating service set in [Ratings] SubmitURL.
+        #[arg(long)]
+        submit: bool,
     },
     /// Search recipes by name, category or description.
     Search { query: String },
     /// Show a recipe and its install plan.
     Show { id: String },
+}
+
+#[derive(Subcommand)]
+enum LogsCmd {
+    /// List a bottle's debug logs.
+    List {
+        #[arg(short, long)]
+        bottle: Option<String>,
+    },
+    /// Show a log (default: the newest), optionally filtered.
+    Show {
+        #[arg(short, long)]
+        bottle: Option<String>,
+        /// Log file (default: newest).
+        file: Option<PathBuf>,
+        /// Only these channels (repeatable), e.g. --channel d3d.
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Only errors.
+        #[arg(long)]
+        errors: bool,
+        #[arg(long)]
+        no_fixme: bool,
+        #[arg(long)]
+        grep: Option<String>,
+        /// Collapse repeated messages.
+        #[arg(long)]
+        collapse: bool,
+        /// Count messages per channel instead.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// List debug channel presets for `run --debug-preset`.
+    Presets,
+    /// Delete a bottle's logs.
+    Clear {
+        #[arg(short, long)]
+        bottle: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -159,6 +281,10 @@ struct LaunchArgs {
     /// Append Wine output to this log file (enables useful debug channels).
     #[arg(long)]
     log: Option<PathBuf>,
+    /// Debug channel preset (see `crossreverse logs presets`); logs to the
+    /// bottle's log folder unless --log is given.
+    #[arg(long)]
+    debug_preset: Option<String>,
     /// Extra environment variable KEY=VALUE (repeatable).
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
@@ -208,6 +334,13 @@ enum ComponentCmd {
     Add { name: String, path: PathBuf },
     /// Unregister a component.
     Remove { name: String },
+    /// Check a component's DLLs against the hashes recorded when it was added.
+    Verify {
+        name: String,
+        /// Record the current files as the new reference.
+        #[arg(long)]
+        update: bool,
+    },
     /// Download (URL) or unpack a DXVK/DXMT release and register it.
     Install {
         name: String,
@@ -225,6 +358,8 @@ enum UpdateCmd {
     Download,
     /// Set the update feed URL.
     Feed { url: String },
+    /// Check for updates automatically when the app starts: on or off.
+    Auto { value: String },
 }
 
 #[derive(Subcommand)]
@@ -267,7 +402,9 @@ enum BottleCmd {
         #[arg(long)]
         clear: bool,
     },
-    /// Change a setting: graphics, sync, runtime, description, winver-label.
+    /// Change a setting: graphics (auto, best, wined3d, dxvk, dxmt, d3dmetal,
+    /// moltenvk), sync, runtime, description, hud, highres, dlss, autographics, or
+    /// emulate-modes on|off|auto (fake 640x480 etc. for old games; needs Wine 10+).
     Set {
         name: String,
         key: String,
@@ -315,6 +452,50 @@ enum BottleCmd {
     },
     /// Copy a bottle (APFS clone when possible).
     Copy { from: String, to: String },
+    /// List programs installed in the bottle (Windows Uninstall entries).
+    Apps { name: Option<String> },
+    /// Restart the bottle like a Windows reboot (runs RunOnce entries).
+    Reboot { name: Option<String> },
+    /// Ask programs to close and shut the bottle down.
+    Shutdown { name: Option<String> },
+    /// Repair a bottle: quarantine, missing Windows system files, links.
+    Repair { name: String },
+    /// Apply pending template upgrades now.
+    Upgrade { name: String },
+    /// Show the bottle id, or give it a new one.
+    Uuid {
+        name: String,
+        /// Generate a new random id.
+        #[arg(long, conflicts_with = "set")]
+        new: bool,
+        /// Use this id.
+        #[arg(long)]
+        set: Option<String>,
+    },
+    /// Share a copy with all users of this Mac (managed bottle).
+    Publish {
+        name: String,
+        /// Into /Library/Application Support (asks for an administrator).
+        #[arg(long)]
+        system: bool,
+    },
+    /// Build a macOS installer package (.pkg) that installs the bottle for all users.
+    Package {
+        name: String,
+        file: PathBuf,
+        #[arg(long, default_value = "1.0")]
+        version: String,
+    },
+    /// List control panels, or open one (winecfg, taskmgr, regedit, ...).
+    Panel { name: String, panel: Option<String> },
+    /// List file associations, or turn one on/off for launchers.
+    Assoc {
+        name: String,
+        #[arg(long, conflicts_with = "disable")]
+        enable: Option<String>,
+        #[arg(long)]
+        disable: Option<String>,
+    },
 }
 
 struct Ctx {
@@ -372,13 +553,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             );
         }
-        Cmd::Quit { bottle, wait } => {
+        Cmd::Quit {
+            bottle,
+            wait,
+            force,
+        } => {
             let l = LaunchArgs {
                 bottle,
                 no_upgrade: true,
                 ..Default::default()
             };
-            let arg = if wait { "-w" } else { "-k" };
+            let arg = if wait {
+                "-w"
+            } else if force {
+                "-k9"
+            } else {
+                "-k"
+            };
             return launch(
                 &ctx,
                 &l,
@@ -387,7 +578,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 },
             );
         }
-        Cmd::Recipes(c) => recipes_cmd(&ctx, c)?,
+        Cmd::Recipes(c) => recipes_cmd(&mut ctx, c)?,
         Cmd::Install {
             recipe,
             bottle,
@@ -397,20 +588,85 @@ fn run(cli: Cli) -> Result<ExitCode> {
             installer_args,
             no_deps,
             runtime,
+            trust,
+            force,
+            detect,
+            steam,
         } => install_cmd(
             &ctx,
-            recipe,
-            bottle,
-            new_bottle,
-            template,
-            installer,
-            installer_args,
-            no_deps,
-            runtime,
+            InstallArgs {
+                recipe,
+                bottle,
+                new_bottle,
+                template,
+                installer,
+                installer_args,
+                no_deps,
+                runtime,
+                trust,
+                force,
+                detect,
+                steam,
+            },
         )?,
+        Cmd::Detect { days } => detect_cmd(&ctx, days)?,
+        Cmd::Logs(c) => logs_cmd(&ctx, c)?,
+        Cmd::Support { bottle, output } => {
+            let out = match output {
+                Some(o) => o,
+                None => std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .context("HOME is not set")?
+                    .join("Desktop/crossreverse-support.zip"),
+            };
+            let bottle = match bottle {
+                Some(b) => Some(b),
+                None => ctx.store.default_name()?,
+            };
+            eprintln!("Collecting system information...");
+            support::bundle(
+                &ctx.settings,
+                &ctx.store,
+                &ctx.runtimes,
+                bottle.as_deref(),
+                &out,
+            )?;
+            println!(
+                "Wrote {}. It contains no serial numbers; review it before sending it to anyone.",
+                out.display()
+            );
+        }
+        Cmd::OpenUrl { url, yes } => return open_url_cmd(&mut ctx, &url, yes),
+        Cmd::UrlHandler => {
+            let app = ctx.settings.launchers_dir().join(urlscheme::HANDLER_APP);
+            urlscheme::install_handler(&cli_executable(), &app)?;
+            println!(
+                "Installed {}; crossreverse:// links now open in Terminal and ask before doing anything.",
+                app.display()
+            );
+        }
         Cmd::Compat(c) => compat_cmd(&ctx, c)?,
-        Cmd::Doctor => {
+        Cmd::Doctor { fix } => {
             let checks = doctor::run(&ctx.settings, &ctx.store, &ctx.runtimes);
+            if fix {
+                let mut fixed = 0;
+                for c in checks.iter().filter(|c| c.status != doctor::Status::Ok) {
+                    if let Some(a) = &c.action {
+                        eprintln!("==> {}", a.describe());
+                        match doctor::apply(a, &mut ctx.settings, &ctx.store, &ctx.runtimes) {
+                            Ok(m) => {
+                                println!("    {m}");
+                                fixed += 1;
+                            }
+                            Err(e) => eprintln!("    failed: {e}"),
+                        }
+                    }
+                }
+                if fixed == 0 {
+                    println!("Nothing doctor can fix automatically.");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut failed = false;
             for c in &checks {
                 let tag = match c.status {
@@ -424,6 +680,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("[{tag}] {:<22} {}", c.name, c.detail);
                 if let Some(f) = &c.fix {
                     println!("       fix: {f}");
+                }
+                if c.status != doctor::Status::Ok {
+                    if let Some(a) = &c.action {
+                        println!("       `crossreverse doctor --fix` can {}", a.describe());
+                    }
                 }
             }
             if failed {
@@ -467,10 +728,16 @@ impl LaunchArgs {
                     .with_context(|| format!("--env expects KEY=VALUE, got '{kv}'"))
             })
             .collect::<Result<Vec<_>>>()?;
+        let preset = match &self.debug_preset {
+            Some(p) => Some(logs::channels(p).with_context(|| {
+                format!("unknown debug preset '{p}'; see `crossreverse logs presets`")
+            })?),
+            None => None,
+        };
         Ok(LaunchOptions {
             detach: self.detach,
             dll_overrides: self.dll.clone(),
-            debug: self.debug.clone(),
+            debug: self.debug.clone().or(preset),
             log_file: self.log.clone(),
             extra_env,
             workdir: self.workdir.clone(),
@@ -497,8 +764,34 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
         _ => ModeKind::Other,
     };
     let launcher = ctx.launcher();
-    let p = launcher.prepare(l.bottle.as_deref(), mode, &l.options()?)?;
+    if mode_kind_runs_wine(&mode) {
+        if let Ok(b) = ctx.store.open(l.bottle.as_deref()) {
+            if b.is_managed() && !l.dry_run {
+                eprintln!(
+                    "crossreverse: '{}' is a shared bottle; making your private copy...",
+                    b.name
+                );
+                maintenance::adopt_managed(&ctx.store, &b.name)?;
+            }
+        }
+    }
+    let mut opts = l.options()?;
+    if l.debug_preset.is_some() && opts.log_file.is_none() && !l.dry_run {
+        let b = ctx.store.open(l.bottle.as_deref())?;
+        let label = match &mode {
+            RunMode::Exe { program, .. } => program.clone(),
+            RunMode::Start { document } => document.clone(),
+            _ => "session".into(),
+        };
+        let path = logs::new_log_path(&b, &label)?;
+        eprintln!("crossreverse: logging to {}", path.display());
+        opts.log_file = Some(path);
+    }
+    let p = launcher.prepare(l.bottle.as_deref(), mode, &opts)?;
     print_warnings(&p);
+    if let Some(b) = p.auto_backend {
+        eprintln!("crossreverse: using {b} (best backend for this program)");
+    }
     if l.dry_run {
         println!("bottle:   {} ({})", p.bottle.name, p.bottle.path.display());
         println!(
@@ -507,6 +800,15 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
             p.runtime.root.display()
         );
         println!("graphics: {}", p.backend);
+        println!(
+            "classic resolutions: {}",
+            match p.mode_emulation {
+                Some(true) => "emulated",
+                Some(false) => "off",
+                None if p.old_directx => "not available on this runtime",
+                None => "unchanged",
+            }
+        );
         println!(
             "upgrade:  {}",
             if p.needs_upgrade {
@@ -561,6 +863,23 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
     })
 }
 
+fn mode_kind_runs_wine(mode: &RunMode) -> bool {
+    !matches!(mode, RunMode::Unix { .. })
+}
+
+/// Asks a yes/no question on the terminal; `false` when not interactive.
+fn confirm(question: &str) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).is_ok()
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -601,11 +920,14 @@ fn runtime_cmd(ctx: &mut Ctx, c: RuntimeCmd) -> Result<()> {
                         if rt.has_winemetal {
                             feats.push("winemetal");
                         }
+                        if rt.supports_mode_emulation() {
+                            feats.push("classic-modes");
+                        }
                         if rt.discovered {
                             feats.push("discovered");
                         }
                         println!(
-                            "{mark} {:<14} [{}] {}",
+                            "{mark} {:<18} [{}] {}",
                             rt.name,
                             feats.join(", "),
                             rt.root.display()
@@ -677,9 +999,27 @@ fn component_cmd(ctx: &mut Ctx, c: ComponentCmd) -> Result<()> {
                 println!("{:<8} {}", comp.name, comp.root.display());
             }
         }
+        ComponentCmd::Verify { name, update } => {
+            let c = ctx.runtimes.component(&name)?;
+            if update {
+                let n = c.write_manifest()?;
+                println!("Recorded {n} file hashes for '{name}'");
+            } else {
+                match c.verify_manifest()? {
+                    None => bail!("'{name}' has no hash manifest; record one with --update"),
+                    Some(p) if p.is_empty() => println!("'{name}': all files match"),
+                    Some(p) => {
+                        for x in &p {
+                            println!("{x}");
+                        }
+                        bail!("'{name}': {} file(s) differ from the manifest", p.len());
+                    }
+                }
+            }
+        }
         ComponentCmd::Add { name, path } => {
-            if name != "dxvk" && name != "dxmt" {
-                bail!("component name must be 'dxvk' or 'dxmt'");
+            if !["dxvk", "dxmt", "moltenvk"].contains(&name.as_str()) {
+                bail!("component name must be 'dxvk', 'dxmt' or 'moltenvk'");
             }
             let c = ctx.runtimes.add_component(&name, &path)?;
             ctx.runtimes.save()?;
@@ -728,8 +1068,9 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                 } else {
                     " "
                 };
+                let shared = if b.is_managed() { " [shared]" } else { "" };
                 println!(
-                    "{mark} {:<20} {:<9} {:<6} {:<10} {}",
+                    "{mark} {:<20} {:<11} {:<6} {:<10} {}{shared}",
                     b.name,
                     b.template().unwrap_or("?"),
                     b.arch().as_str(),
@@ -744,7 +1085,7 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
         }
         BottleCmd::Templates => {
             for t in template::TEMPLATES {
-                println!("{:<9} {:<6} {}", t.id, t.arch.as_str(), t.description);
+                println!("{:<11} {:<6} {}", t.id, t.arch.as_str(), t.description);
             }
         }
         BottleCmd::Create {
@@ -787,6 +1128,51 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                     .map(|g| g.to_string())
                     .unwrap_or_else(|| "auto".into())
             );
+            println!(
+                "classic res: {}",
+                match b.mode_emulation() {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "auto (on for DirectX 9/8/DirectDraw games)",
+                }
+            );
+            println!(
+                "auto graphics: {}",
+                on_off(
+                    b.flag(crossreverse_core::bottle::FLAG_AUTO_GRAPHICS)
+                        .unwrap_or(false)
+                )
+            );
+            println!("sync:        {}", b.sync_mode());
+            println!(
+                "metal hud:   {}",
+                on_off(
+                    b.flag(crossreverse_core::bottle::FLAG_METAL_HUD)
+                        .unwrap_or(false)
+                )
+            );
+            println!(
+                "high res:    {}",
+                on_off(
+                    b.flag(crossreverse_core::bottle::FLAG_HIGH_RES)
+                        .unwrap_or(false)
+                )
+            );
+            println!(
+                "dlss:        {}",
+                on_off(
+                    b.flag(crossreverse_core::bottle::FLAG_DLSS)
+                        .unwrap_or(false)
+                )
+            );
+            println!(
+                "template rev: {} (current {})",
+                b.template_revision(),
+                template::TEMPLATE_REVISION
+            );
+            if b.is_managed() {
+                println!("shared:      yes (read-only; launching makes a private copy)");
+            }
             println!("description: {}", b.description().unwrap_or(""));
             println!(
                 "default:     {}",
@@ -930,27 +1316,243 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
             ctx.store.set_default(&name)?;
             println!("Default bottle is now '{name}'");
         }
+        BottleCmd::Set { name, key, value }
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "emulate-modes" | "classic-resolutions"
+            ) =>
+        {
+            let v = match value.to_ascii_lowercase().as_str() {
+                "auto" => None,
+                "on" | "yes" | "true" | "1" => Some(true),
+                "off" | "no" | "false" | "0" => Some(false),
+                other => bail!("{key} must be on, off or auto, not '{other}'"),
+            };
+            let launcher = Launcher::new(&ctx.settings, &ctx.store, &ctx.runtimes);
+            if let Some(rt) = launcher.set_mode_emulation(&name, v)? {
+                println!(
+                    "Moved '{name}' to runtime '{rt}' (it can fake classic resolutions); \
+                     the bottle is upgraded on its next launch. Moving it back to an \
+                     older Wine afterwards is not supported."
+                );
+            }
+            println!("Updated '{name}': {key} = {value}");
+        }
         BottleCmd::Set { name, key, value } => {
             let mut b = ctx.store.open(Some(&name))?;
+            use crossreverse_core::bottle::{
+                FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES, FLAG_METAL_HUD,
+            };
             match key.to_ascii_lowercase().as_str() {
                 "graphics" | "backend" => {
-                    let backend = if value == "auto" {
-                        None
-                    } else {
-                        Some(value.parse::<GraphicsBackend>()?)
+                    let backend = match value.as_str() {
+                        "auto" => None,
+                        "best" => {
+                            b.set_flag(FLAG_AUTO_GRAPHICS, Some(true));
+                            None
+                        }
+                        v => Some(v.parse::<GraphicsBackend>()?),
                     };
                     b.set_graphics_backend(backend);
                 }
+                "autographics" | "auto-graphics" => {
+                    b.set_flag(FLAG_AUTO_GRAPHICS, Some(parse_on_off(&value)?))
+                }
+                "hud" | "metalhud" | "metal-hud" => {
+                    b.set_flag(FLAG_METAL_HUD, Some(parse_on_off(&value)?))
+                }
+                "highres" | "retina" | "high-resolution" => {
+                    b.set_flag(FLAG_HIGH_RES, Some(parse_on_off(&value)?))
+                }
+                "dlss" => b.set_flag(FLAG_DLSS, Some(parse_on_off(&value)?)),
                 "sync" => b.set_sync(&value)?,
                 "runtime" => {
                     ctx.runtimes.get(&value)?;
                     b.set_bottle_value("Runtime", &value);
                 }
                 "description" => b.set_bottle_value("Description", &value),
-                other => bail!("unknown setting '{other}' (graphics, sync, runtime, description)"),
+                other => bail!(
+                    "unknown setting '{other}' (graphics, sync, runtime, emulate-modes, description, hud, highres, dlss, autographics)"
+                ),
             }
             b.save()?;
             println!("Updated '{}': {key} = {value}", b.name);
+        }
+        BottleCmd::Apps { name } => {
+            let b = ctx.store.open(name.as_deref())?;
+            let apps = detect::installed_apps(&b);
+            if apps.is_empty() {
+                println!("No programs registered in '{}'.", b.name);
+            }
+            for a in apps {
+                println!(
+                    "{:<40} {:<14} {}",
+                    a.display_name,
+                    a.version,
+                    if a.publisher.is_empty() {
+                        a.key.clone()
+                    } else {
+                        a.publisher.clone()
+                    }
+                );
+            }
+        }
+        BottleCmd::Reboot { name } => {
+            let b = ctx.store.open(name.as_deref())?;
+            maintenance::reboot(&ctx.launcher(), &b.name)?;
+            println!("Restarted '{}'", b.name);
+        }
+        BottleCmd::Shutdown { name } => {
+            let b = ctx.store.open(name.as_deref())?;
+            maintenance::shutdown(&ctx.launcher(), &b.name)?;
+            println!("Shut down '{}'", b.name);
+        }
+        BottleCmd::Repair { name } => {
+            eprintln!("Repairing '{name}'...");
+            let r = maintenance::repair(&ctx.launcher(), &name)?;
+            for a in &r.actions {
+                println!("  {a}");
+            }
+            println!(
+                "Missing Windows system files: {} before, {} after",
+                r.missing_before.len(),
+                r.missing_after.len()
+            );
+            for m in r.missing_after.iter().take(10) {
+                println!("  still missing: {m}");
+            }
+            if !r.registry_missing.is_empty() {
+                println!(
+                    "Registry files recreated by Wine: {}",
+                    r.registry_missing.join(", ")
+                );
+            }
+        }
+        BottleCmd::Upgrade { name } => {
+            {
+                let mut b = ctx.store.open(Some(&name))?;
+                b.set_bottle_value("TemplateRevision", "1");
+                b.save()?;
+            }
+            let p = ctx.launcher().prepare(
+                Some(&name),
+                RunMode::Wineserver {
+                    args: vec!["-w".into()],
+                },
+                &LaunchOptions::default(),
+            )?;
+            let steps = p.template_steps.len();
+            print_warnings(&p);
+            ctx.launcher().execute(p)?;
+            println!("Upgraded '{name}' ({steps} step(s))");
+        }
+        BottleCmd::Uuid { name, new, set } => {
+            if new || set.is_some() {
+                let (id, had) = maintenance::set_uuid(&ctx.store, &name, set.as_deref())?;
+                println!("Bottle id of '{name}' is now {id}");
+                if had {
+                    let b = ctx.store.open(Some(&name))?;
+                    print_sync(&desktop::sync(
+                        &b,
+                        &ctx.settings.launchers_dir(),
+                        &cli_executable(),
+                    )?);
+                }
+            } else {
+                println!(
+                    "{}",
+                    ctx.store.open(Some(&name))?.bottle_id().unwrap_or("-")
+                );
+            }
+        }
+        BottleCmd::Publish { name, system } => {
+            let root = PathBuf::from(if system {
+                maintenance::SYSTEM_ROOT
+            } else {
+                maintenance::SHARED_ROOT
+            });
+            let dest = maintenance::publish(&ctx.store, &name, &root, system)?;
+            println!(
+                "Published '{name}' to {}; every user of this Mac now sees it (their first launch makes a private copy)",
+                dest.display()
+            );
+        }
+        BottleCmd::Package {
+            name,
+            file,
+            version,
+        } => {
+            eprintln!("Building {}...", file.display());
+            maintenance::package(&ctx.store, &name, &file, &version)?;
+            println!(
+                "Built {}; it installs '{name}' into {} for all users",
+                file.display(),
+                maintenance::SHARED_ROOT
+            );
+        }
+        BottleCmd::Panel { name, panel } => {
+            let b = ctx.store.open(Some(&name))?;
+            match panel {
+                None => {
+                    for p in panels::list(&b) {
+                        println!("{:<12} {:<28} {}", p.id, p.name, p.description);
+                    }
+                }
+                Some(id) => {
+                    let p = panels::find(&b, &id).with_context(|| {
+                        format!("no control panel '{id}'; see `crossreverse bottle panel {name}`")
+                    })?;
+                    let l = LaunchArgs {
+                        bottle: Some(b.name.clone()),
+                        ..Default::default()
+                    };
+                    launch(ctx, &l, p.mode())?;
+                }
+            }
+        }
+        BottleCmd::Assoc {
+            name,
+            enable,
+            disable,
+        } => {
+            let mut b = ctx.store.open(Some(&name))?;
+            if let Some(e) = enable.or(disable.clone()) {
+                b.set_association(&e, disable.is_none());
+                b.save()?;
+                println!(
+                    "{} .{} for launchers in '{name}'",
+                    if disable.is_none() {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
+                    e.trim_start_matches('.')
+                );
+                print_sync(&desktop::sync(
+                    &b,
+                    &ctx.settings.launchers_dir(),
+                    &cli_executable(),
+                )?);
+            } else {
+                let sys = crossreverse_core::registry::Hive::load(&b.path.join("system.reg"));
+                let user = crossreverse_core::registry::Hive::load(&b.path.join("user.reg"));
+                let assocs = crossreverse_core::registry::associations(&sys, &user);
+                if assocs.is_empty() {
+                    println!("No file associations registered in '{name}'.");
+                }
+                for a in assocs {
+                    println!(
+                        "{} .{:<8} {}",
+                        if b.association_enabled(&a.extension) {
+                            "on "
+                        } else {
+                            "off"
+                        },
+                        a.extension,
+                        a.program
+                    );
+                }
+            }
         }
         BottleCmd::EnvVar {
             name,
@@ -979,6 +1581,15 @@ fn cli_progress(p: Progress) {
 }
 
 fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
+    if let UpdateCmd::Auto { value } = &c {
+        let on = parse_on_off(value)?;
+        ctx.settings
+            .file
+            .set("Updates", "AutoCheck", if on { "on" } else { "off" });
+        ctx.settings.save()?;
+        println!("Automatic update checks {}", if on { "on" } else { "off" });
+        return Ok(());
+    }
     if let UpdateCmd::Feed { url } = &c {
         ctx.settings.file.set("Updates", "FeedURL", url);
         ctx.settings.save()?;
@@ -1007,15 +1618,131 @@ fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
     Ok(())
 }
 
-fn recipes_cmd(ctx: &Ctx, c: RecipesCmd) -> Result<()> {
+fn rating_label(r: &Recipe, file: &ratings::RatingsFile) -> String {
+    ratings::verdict(r, file)
+        .map(|v| v.level.label().to_string())
+        .unwrap_or_default()
+}
+
+fn recipes_cmd(ctx: &mut Ctx, c: RecipesCmd) -> Result<()> {
+    match c {
+        RecipesCmd::Import { file, name, trust } => {
+            let rep = crosstie::import_file(&file)?;
+            for w in rep.warnings.iter().take(20) {
+                eprintln!("warning: {w}");
+            }
+            if rep.warnings.len() > 20 {
+                eprintln!("warning: ... and {} more", rep.warnings.len() - 20);
+            }
+            if rep.recipes.is_empty() {
+                bail!("no usable apps in {}", file.display());
+            }
+            let name = name.unwrap_or_else(|| {
+                format!(
+                    "crosstie-{}",
+                    file.file_stem().unwrap_or_default().to_string_lossy()
+                )
+            });
+            let out = crosstie::save_bundle(&ctx.settings.user_dir, &name, &rep.recipes, trust)?;
+            println!(
+                "Imported {} recipes ({} skipped) into {}",
+                rep.recipes.len(),
+                rep.skipped.len(),
+                out.display()
+            );
+            if !trust {
+                println!("They are marked untrusted: installing one asks for --trust. CrossTie data belongs to its publisher; use it only as their terms allow.");
+            }
+            return Ok(());
+        }
+        RecipesCmd::Update => {
+            let r = feed::update(&mut ctx.settings, &mut cli_progress)?;
+            ctx.settings.save()?;
+            println!(
+                "Recipes updated: {} recipes, {} skipped",
+                r.recipes,
+                r.skipped.len()
+            );
+            return Ok(());
+        }
+        RecipesCmd::Feed { url, auto } => {
+            if let Some(u) = &url {
+                ctx.settings.file.set(feed::SECTION, "FeedURL", u);
+            }
+            if let Some(a) = &auto {
+                let on = parse_on_off(a)?;
+                ctx.settings
+                    .file
+                    .set(feed::SECTION, "AutoUpdate", if on { "on" } else { "off" });
+            }
+            if url.is_some() || auto.is_some() {
+                ctx.settings.save()?;
+            }
+            println!(
+                "feed: {}\nautomatic updates: {}\nlast updated: {}",
+                feed::feed_url(&ctx.settings).unwrap_or_else(|| "(none)".into()),
+                on_off(feed::auto_update(&ctx.settings)),
+                feed::last_updated(&ctx.settings)
+                    .map(|t| format!("{t} (unix time)"))
+                    .unwrap_or_else(|| "never".into())
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let catalog = Catalog::load(&ctx.settings.user_dir);
     for w in &catalog.warnings {
         eprintln!("crossreverse: warning: {w}");
     }
+    let rfile = ratings::RatingsFile::load(&ctx.settings.user_dir);
     match c {
-        RecipesCmd::List { all } => {
-            for r in catalog.all().iter().filter(|r| all || !r.component) {
-                println!("{:<18} {:<14} {}", r.id, r.category, r.name);
+        RecipesCmd::Import { .. } | RecipesCmd::Update | RecipesCmd::Feed { .. } => unreachable!(),
+        RecipesCmd::Rate {
+            id,
+            medal,
+            note,
+            submit,
+        } => {
+            let r = load_recipe(&catalog, &id)?;
+            let rt = ctx
+                .runtimes
+                .resolve(None, ctx.settings.default_runtime())
+                .map(|r| format!("{} {}", r.name, r.version().unwrap_or_default()))
+                .unwrap_or_default();
+            let mut file = rfile;
+            let level = file.rate(&r.id, &medal, &note, &rt)?;
+            if submit {
+                let url = ratings::submit_url(&ctx.settings).context(
+                    "no rating service configured: set [Ratings] SubmitURL in crossreverse.conf",
+                )?;
+                let entry = file.get(&r.id).cloned().expect("just rated");
+                ratings::submit(&url, &r, &entry)?;
+                if let Some(e) = file.ratings.get_mut(&r.id.to_ascii_lowercase()) {
+                    e.submitted = true;
+                }
+                println!("Sent your rating to {url}");
+            }
+            file.save(&ctx.settings.user_dir)?;
+            println!("Rated {}: {}", r.name, level.label());
+        }
+        RecipesCmd::List { all, featured } => {
+            let list: Vec<&Recipe> = if featured {
+                catalog.featured()
+            } else {
+                catalog
+                    .all()
+                    .iter()
+                    .filter(|r| all || !r.component)
+                    .collect()
+            };
+            for r in list {
+                println!(
+                    "{:<22} {:<18} {:<18} {}",
+                    r.id,
+                    truncate(&r.category, 18),
+                    rating_label(r, &rfile),
+                    r.name
+                );
             }
         }
         RecipesCmd::Search { query } => {
@@ -1024,7 +1751,13 @@ fn recipes_cmd(ctx: &Ctx, c: RecipesCmd) -> Result<()> {
                 println!("No recipes match '{query}'. Install it as an unlisted app: crossreverse install --installer SETUP.exe");
             }
             for r in found {
-                println!("{:<18} {:<14} {}", r.id, r.category, r.name);
+                println!(
+                    "{:<22} {:<18} {:<18} {}",
+                    r.id,
+                    truncate(&r.category, 18),
+                    rating_label(r, &rfile),
+                    r.name
+                );
             }
         }
         RecipesCmd::Show { id } => {
@@ -1051,6 +1784,51 @@ fn recipes_cmd(ctx: &Ctx, c: RecipesCmd) -> Result<()> {
             if let Some(n) = &r.notes {
                 println!("notes:     {n}");
             }
+            if let Some(n) = &r.install_notes {
+                println!("install:   {n}");
+            }
+            if let Some(v) = ratings::verdict(&r, &rfile) {
+                println!("rating:    {} ({})", v.level.label(), v.basis);
+            }
+            if let Some(sid) = &r.steam_id {
+                println!(
+                    "steam:     app {sid}{}",
+                    if r.is_steam_game() {
+                        " (installed through Steam)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(p) = &r.download_page {
+                println!("download:  {p}");
+            }
+            if !r.download_globs.is_empty() {
+                println!("detects:   {}", r.download_globs.join(", "));
+            }
+            if let Some(v) = &r.verify {
+                let mut parts: Vec<String> = Vec::new();
+                parts.extend(v.key_pattern.iter().map(|k| format!("key {k}")));
+                parts.extend(v.display_pattern.iter().map(|k| format!("name {k}")));
+                parts.extend(v.files.iter().cloned());
+                println!("verifies:  {}", parts.join("; "));
+            }
+            if r.post_install_reboot {
+                println!("reboot:    after install");
+            }
+            if !r.run.is_empty() {
+                println!(
+                    "runs:      {}",
+                    r.run
+                        .iter()
+                        .map(|x| x.program.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if r.untrusted {
+                println!("trust:     untrusted (imported); install with --trust");
+            }
             println!("source:    {}", r.source);
             let mut cat = catalog.clone();
             cat.insert(r.clone());
@@ -1073,9 +1851,7 @@ fn load_recipe(catalog: &Catalog, id_or_path: &str) -> Result<Recipe> {
         .with_context(|| format!("unknown recipe '{id_or_path}'; see `crossreverse recipes list`"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn install_cmd(
-    ctx: &Ctx,
+struct InstallArgs {
     recipe: Option<String>,
     bottle: Option<String>,
     new_bottle: Option<String>,
@@ -1084,9 +1860,74 @@ fn install_cmd(
     installer_args: Vec<String>,
     no_deps: bool,
     runtime: Option<String>,
-) -> Result<()> {
+    trust: bool,
+    force: bool,
+    detect: bool,
+    steam: Option<String>,
+}
+
+fn install_cmd(ctx: &Ctx, a: InstallArgs) -> Result<()> {
     let mut catalog = Catalog::load(&ctx.settings.user_dir);
-    let (recipe_id, display) = match &recipe {
+    let mut installer = a.installer.clone();
+    let mut recipe_arg = a.recipe.clone();
+    if let Some(id) = &a.steam {
+        if !id.chars().all(|c| c.is_ascii_digit()) || id.is_empty() {
+            bail!("--steam expects a numeric Steam app id");
+        }
+        let r = catalog
+            .all()
+            .iter()
+            .find(|r| r.steam_id.as_deref() == Some(id.as_str()) && r.is_steam_game())
+            .cloned()
+            .unwrap_or_else(|| Recipe {
+                id: format!("steam-{id}"),
+                name: format!("Steam app {id}"),
+                steam_id: Some(id.clone()),
+                template: Some("win10_64".into()),
+                source: "steam".into(),
+                ..Default::default()
+            });
+        recipe_arg = Some(r.id.clone());
+        catalog.insert(r);
+    }
+    if a.detect {
+        let found = detect::scan_downloads(&detect::download_dirs(&ctx.settings), &catalog, 0);
+        let pick = match &recipe_arg {
+            Some(id) => {
+                let rid = load_recipe(&catalog, id)?.id;
+                found
+                    .into_iter()
+                    .find(|f| f.recipe.as_deref() == Some(rid.as_str()))
+            }
+            None => found.into_iter().next(),
+        };
+        match pick {
+            Some(f) => {
+                eprintln!("Using {}", f.path.display());
+                if recipe_arg.is_none() {
+                    recipe_arg = f.recipe.clone();
+                }
+                installer = Some(f.path);
+            }
+            None => {
+                let discs = detect::scan_volumes(std::path::Path::new("/Volumes"), &catalog);
+                let disc = discs
+                    .into_iter()
+                    .find(|d| recipe_arg.is_none() || d.recipe.is_some() && d.recipe == recipe_arg);
+                match disc.and_then(|d| d.setup.map(|s| (s, d.recipe))) {
+                    Some((setup, rid)) => {
+                        eprintln!("Using install disc {}", setup.display());
+                        if recipe_arg.is_none() {
+                            recipe_arg = rid;
+                        }
+                        installer = Some(setup);
+                    }
+                    None => bail!("no matching installer found in Downloads or on a mounted disc; see `crossreverse detect`"),
+                }
+            }
+        }
+    }
+    let (recipe_id, display) = match &recipe_arg {
         Some(r) => {
             let rec = load_recipe(&catalog, r)?;
             let out = (Some(rec.id.clone()), rec.name.clone());
@@ -1096,7 +1937,7 @@ fn install_cmd(
         None => {
             let f = installer
                 .as_ref()
-                .context("give a recipe id/file, or --installer for an unlisted app")?;
+                .context("give a recipe id/file, --installer, --detect or --steam")?;
             (
                 None,
                 f.file_stem()
@@ -1106,9 +1947,29 @@ fn install_cmd(
             )
         }
     };
-    let target = match (bottle, new_bottle) {
+    // Untrusted recipes: ask on a terminal instead of failing outright.
+    let mut trust = a.trust;
+    if !trust {
+        if let Some(id) = &recipe_id {
+            let plan = catalog.resolve(id)?;
+            if let Some(u) = plan.iter().find(|r| r.untrusted) {
+                eprintln!(
+                    "'{}' comes from {}, a third-party recipe file whose signature crossreverse cannot check.",
+                    u.name, u.source
+                );
+                trust = confirm("Install it anyway?");
+                if !trust {
+                    bail!("not installed (pass --trust to skip this question)");
+                }
+            }
+        }
+    }
+    let target = match (a.bottle, a.new_bottle) {
         (Some(b), _) => Target::Existing(b),
-        (None, Some(n)) => Target::New { name: n, template },
+        (None, Some(n)) => Target::New {
+            name: n,
+            template: a.template,
+        },
         (None, None) => {
             let mut name = display.replace(['/', ':'], "-");
             let mut n = 2;
@@ -1116,17 +1977,19 @@ fn install_cmd(
                 name = format!("{} {n}", display.replace(['/', ':'], "-"));
                 n += 1;
             }
-            Target::New { name, template }
+            Target::New {
+                name,
+                template: a.template,
+            }
         }
     };
-    let req = InstallRequest {
-        recipe: recipe_id,
-        target,
-        installer_file: installer,
-        installer_args,
-        skip_dependencies: no_deps,
-        runtime,
-    };
+    let mut req = InstallRequest::new(recipe_id, target);
+    req.installer_file = installer;
+    req.installer_args = a.installer_args;
+    req.skip_dependencies = a.no_deps;
+    req.runtime = a.runtime;
+    req.allow_untrusted = trust;
+    req.force = a.force;
     let launcher = ctx.launcher();
     let engine = Installer::new(&launcher, &catalog);
     let report = engine.install(&req, &mut cli_progress)?;
@@ -1141,11 +2004,253 @@ fn install_cmd(
     if !report.skipped.is_empty() {
         println!("Already present: {}", report.skipped.join(", "));
     }
+    for v in &report.verified {
+        println!("Verified {v}");
+    }
+    for app in &report.new_apps {
+        println!("New program: {} {}", app.display_name, app.version);
+    }
+    for g in &report.steam_pending {
+        println!("{g}: Steam is downloading it; launchers appear after you start it once.");
+    }
     print_sync(&report.launchers);
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
     Ok(())
+}
+
+fn detect_cmd(ctx: &Ctx, days: u64) -> Result<()> {
+    let catalog = Catalog::load(&ctx.settings.user_dir);
+    let found = detect::scan_downloads(&detect::download_dirs(&ctx.settings), &catalog, days);
+    if found.is_empty() {
+        println!("No Windows installers in your Downloads or Desktop folders.");
+    }
+    for f in &found {
+        let name = f
+            .recipe
+            .as_deref()
+            .and_then(|id| catalog.get(id))
+            .map(|r| format!("{} (recipe {})", r.name, r.id))
+            .unwrap_or_else(|| "unlisted".into());
+        println!(
+            "{:<50} {:>8.1} MB  {name}",
+            f.path.display(),
+            f.size as f64 / 1e6
+        );
+    }
+    for d in detect::scan_volumes(std::path::Path::new("/Volumes"), &catalog) {
+        println!(
+            "disc: {} ({}) setup: {}{}",
+            d.label,
+            d.volume.display(),
+            d.setup
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "?".into()),
+            d.recipe
+                .map(|r| format!(" recipe: {r}"))
+                .unwrap_or_default()
+        );
+    }
+    if !found.is_empty() {
+        println!(
+            "Install one with `crossreverse install [RECIPE] --detect` or `--installer PATH`."
+        );
+    }
+    Ok(())
+}
+
+fn logs_cmd(ctx: &Ctx, c: LogsCmd) -> Result<()> {
+    match c {
+        LogsCmd::Presets => {
+            for (n, d, ch) in logs::PRESETS {
+                println!("{n:<10} {d}\n           {ch}");
+            }
+        }
+        LogsCmd::List { bottle } => {
+            let b = ctx.store.open(bottle.as_deref())?;
+            let l = logs::list(&b);
+            if l.is_empty() {
+                println!("No logs. Run a program with `--debug-preset default` to make one.");
+            }
+            for f in l {
+                println!("{:>10} KB  {}", f.size / 1024, f.path.display());
+            }
+        }
+        LogsCmd::Clear { bottle } => {
+            let b = ctx.store.open(bottle.as_deref())?;
+            println!("Deleted {} log(s)", logs::prune(&b, 0));
+        }
+        LogsCmd::Show {
+            bottle,
+            file,
+            channels,
+            exclude,
+            errors,
+            no_fixme,
+            grep,
+            collapse,
+            summary,
+        } => {
+            let path = match file {
+                Some(f) => f,
+                None => {
+                    let b = ctx.store.open(bottle.as_deref())?;
+                    logs::list(&b)
+                        .into_iter()
+                        .next()
+                        .map(|l| l.path)
+                        .context("no logs for this bottle")?
+                }
+            };
+            let text = logs::tail(&path, 64 * 1024 * 1024)?;
+            if summary {
+                for (ch, n) in logs::channel_summary(&text).into_iter().take(40) {
+                    println!("{n:>8}  {ch}");
+                }
+            } else {
+                print!(
+                    "{}",
+                    logs::filter(
+                        &text,
+                        &logs::Filter {
+                            channels,
+                            exclude,
+                            errors_only: errors,
+                            no_fixme,
+                            grep,
+                            collapse,
+                        }
+                    )
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_url_cmd(ctx: &mut Ctx, url: &str, yes: bool) -> Result<ExitCode> {
+    let action = urlscheme::parse(url)?;
+    let ask = |q: &str| yes || confirm(q);
+    match action {
+        urlscheme::UrlAction::Install { recipe, bottle } => {
+            let catalog = Catalog::load(&ctx.settings.user_dir);
+            let r = catalog
+                .get(&recipe)
+                .with_context(|| format!("the link asks for unknown recipe '{recipe}'"))?;
+            println!("A link asks to install {} ({}).", r.name, r.id);
+            if !ask("Install it?") {
+                bail!("cancelled");
+            }
+            install_cmd(
+                ctx,
+                InstallArgs {
+                    recipe: Some(recipe),
+                    bottle,
+                    new_bottle: None,
+                    template: None,
+                    installer: None,
+                    installer_args: vec![],
+                    no_deps: false,
+                    runtime: None,
+                    trust: false,
+                    force: false,
+                    detect: false,
+                    steam: None,
+                },
+            )?;
+        }
+        urlscheme::UrlAction::Steam { app_id } => {
+            println!("A link asks to install Steam app {app_id}.");
+            if !ask("Install it through Steam?") {
+                bail!("cancelled");
+            }
+            install_cmd(
+                ctx,
+                InstallArgs {
+                    recipe: None,
+                    bottle: None,
+                    new_bottle: Some("Steam".to_string()).filter(|n| !ctx.store.exists(n)),
+                    template: None,
+                    installer: None,
+                    installer_args: vec![],
+                    no_deps: false,
+                    runtime: None,
+                    trust: false,
+                    force: false,
+                    detect: false,
+                    steam: Some(app_id),
+                }
+                .with_existing_steam(ctx),
+            )?;
+        }
+        urlscheme::UrlAction::Import { url } => {
+            println!("A link asks to load recipes from {url}.");
+            if !ask("Download and import them (as untrusted)?") {
+                bail!("cancelled");
+            }
+            let cache = ctx.settings.cache_dir().join("url-import");
+            let _ = std::fs::remove_dir_all(&cache);
+            let (file, _) =
+                crossreverse_core::install::fetch(&url, None, Some("import"), &cache, &mut |_| {})?;
+            let bytes = std::fs::read(&file)?;
+            let (recipes, skipped) = feed::parse_feed(&bytes, &format!("link:{url}"))?;
+            if recipes.is_empty() {
+                bail!("no usable recipes at {url}");
+            }
+            let recipes: Vec<Recipe> = recipes
+                .into_iter()
+                .map(|mut r| {
+                    r.untrusted = true;
+                    r
+                })
+                .collect();
+            let name = format!("link-{}", recipes[0].id);
+            let out = crosstie::save_bundle(&ctx.settings.user_dir, &name, &recipes, false)?;
+            println!(
+                "Imported {} recipe(s) ({} skipped) into {}",
+                recipes.len(),
+                skipped.len(),
+                out.display()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+impl InstallArgs {
+    /// Installs into an existing "Steam" bottle when there is one.
+    fn with_existing_steam(mut self, ctx: &Ctx) -> Self {
+        if self.new_bottle.is_none() && ctx.store.exists("Steam") {
+            self.bottle = Some("Steam".into());
+        }
+        self
+    }
+}
+
+fn parse_on_off(v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "yes" | "true" | "1" => Ok(true),
+        "off" | "no" | "false" | "0" => Ok(false),
+        other => bail!("expected on or off, not '{other}'"),
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n - 1).collect::<String>())
+    }
 }
 
 fn compat_cmd(ctx: &Ctx, c: CompatCmd) -> Result<()> {

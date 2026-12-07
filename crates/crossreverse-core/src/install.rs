@@ -6,6 +6,17 @@
 //! → run it and check the result → registry (post) → shortcuts → record.
 //! Then it syncs launchers and runs `install` hooks. An unlisted installer
 //! (no recipe) takes the same path with an empty recipe.
+//!
+//! Around that core: recipes marked `untrusted` (CrossTie imports) need
+//! `allow_untrusted`; a "will not work" rating blocks unless `force`
+//! (CrossOver's install-time compatibility gate); installers are virus
+//! scanned when configured; `installer.winver` applies only while the
+//! installer runs; `[[run]]` steps follow the installer; a reboot
+//! (`wineboot -r`) follows `post_install_reboot` or exit code 3010/1641;
+//! `[verify]` confirms the app is registered (and unlisted installs are
+//! checked for any new Uninstall entry or shortcut); Steam games are
+//! installed by handing `steam://install/<id>` to Steam in the bottle;
+//! `post_dependencies` install after the app.
 
 use std::fs;
 use std::io::Read;
@@ -18,6 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::bottle::{Bottle, SECTION_DLL, SECTION_ENV, SECTION_RECIPES};
 use crate::compat;
 use crate::desktop::{self, SyncReport};
+use crate::detect::{self, InstalledApp};
 use crate::error::{Error, IoContext, Result};
 use crate::hooks;
 use crate::launcher::{cli_executable, LaunchOptions, Launcher, RunMode};
@@ -46,6 +58,25 @@ pub struct InstallRequest {
     pub installer_args: Vec<String>,
     pub skip_dependencies: bool,
     pub runtime: Option<String>,
+    /// Install recipes marked `untrusted` (imported from third parties).
+    pub allow_untrusted: bool,
+    /// Install even when the app is rated "will not work".
+    pub force: bool,
+}
+
+impl InstallRequest {
+    pub fn new(recipe: Option<String>, target: Target) -> Self {
+        InstallRequest {
+            recipe,
+            target,
+            installer_file: None,
+            installer_args: vec![],
+            skip_dependencies: false,
+            runtime: None,
+            allow_untrusted: false,
+            force: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +93,12 @@ pub struct InstallReport {
     pub skipped: Vec<String>,
     pub launchers: SyncReport,
     pub warnings: Vec<String>,
+    /// Post-install checks that passed.
+    pub verified: Vec<String>,
+    /// Uninstall entries that appeared during the install.
+    pub new_apps: Vec<InstalledApp>,
+    /// Steam games handed to Steam (finish in the Steam window).
+    pub steam_pending: Vec<String>,
 }
 
 pub struct Installer<'a> {
@@ -226,32 +263,56 @@ impl<'a> Installer<'a> {
                 vec![Recipe {
                     id: "unlisted".into(),
                     name: format!("Unlisted application ({name})"),
-                    description: String::new(),
-                    category: String::new(),
-                    notes: None,
-                    homepage: None,
-                    template: None,
-                    dependencies: vec![],
-                    component: false,
-                    graphics: None,
-                    sync: None,
-                    winver: None,
-                    env: Default::default(),
-                    dll_overrides: Default::default(),
                     installer: Some(InstallerSpec {
                         kind,
                         args: req.installer_args.clone(),
                         ok_exit_codes: vec![0],
                         ..Default::default()
                     }),
-                    registry: vec![],
-                    launchers: vec![],
-                    compat: vec![],
                     source: "unlisted".into(),
+                    ..Default::default()
                 }]
             }
         };
         let main = plan.last().expect("plan has the main recipe").clone();
+        let mut plan = plan;
+        // Steam games need Steam in the bottle first.
+        if main.is_steam_game() && !plan.iter().any(|r| r.id.eq_ignore_ascii_case("steam")) {
+            if let Some(steam) = self.catalog.get("steam") {
+                plan.insert(plan.len() - 1, steam.clone());
+            }
+        }
+        // Post-dependencies install after the app.
+        if !req.skip_dependencies {
+            for d in &main.post_dependencies {
+                for r in self.catalog.resolve(d)? {
+                    if !plan.iter().any(|p| p.id.eq_ignore_ascii_case(&r.id)) {
+                        plan.push(r);
+                    }
+                }
+            }
+        }
+        // Trust and compatibility gates, before anything changes on disk.
+        if !req.allow_untrusted {
+            if let Some(r) = plan.iter().find(|r| r.untrusted) {
+                return Err(Error::Unsupported(format!(
+                    "recipe '{}' was imported from a third-party file ({}) whose signature crossreverse cannot check; review it with `crossreverse recipes show {}` and re-run with --trust to install it",
+                    r.id, r.source, r.id
+                )));
+            }
+        }
+        if req.recipe.is_some() {
+            let ratings = crate::ratings::RatingsFile::load(&self.launcher.settings.user_dir);
+            let v = crate::ratings::verdict(&main, &ratings);
+            match crate::ratings::gate(&main, v.as_ref()) {
+                crate::ratings::Gate::Block(m) if !req.force => return Err(Error::Unsupported(m)),
+                crate::ratings::Gate::Block(m) | crate::ratings::Gate::Warn(m) => {
+                    progress(Progress::Warning(m.clone()));
+                    report.warnings.push(m);
+                }
+                crate::ratings::Gate::Proceed => {}
+            }
+        }
 
         // 2. Bottle.
         let bottle_name = match &req.target {
@@ -277,6 +338,8 @@ impl<'a> Installer<'a> {
         report.bottle = bottle_name.clone();
 
         // 3. Each recipe.
+        let apps_before = detect::installed_apps(&self.launcher.store.open(Some(&bottle_name))?);
+        let menus_before = desktop::scan(&self.launcher.store.open(Some(&bottle_name))?).len();
         for recipe in &plan {
             let is_main = recipe.id == main.id;
             let bottle = self.launcher.store.open(Some(&bottle_name))?;
@@ -306,6 +369,19 @@ impl<'a> Installer<'a> {
                 progress,
             )?;
             report.installed.push(recipe.id.clone());
+        }
+        let bottle = self.launcher.store.open(Some(&bottle_name))?;
+        report.new_apps = detect::installed_apps(&bottle)
+            .into_iter()
+            .filter(|a| !apps_before.iter().any(|b| b.key == a.key))
+            .collect();
+        if main.id == "unlisted" {
+            let menus_after = desktop::scan(&bottle).len();
+            if report.new_apps.is_empty() && menus_after <= menus_before {
+                let m = "the installer finished but registered no program and created no shortcut; it may have failed or been cancelled (check `crossreverse bottle apps`)".to_string();
+                progress(Progress::Warning(m.clone()));
+                report.warnings.push(m);
+            }
         }
 
         // 4. Launchers and hooks.
@@ -352,6 +428,18 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
+    fn set_winver(&self, bottle: &str, v: &str) -> Result<()> {
+        self.run(
+            bottle,
+            RunMode::Exe {
+                program: "winecfg".into(),
+                args: vec!["-v".into(), v.to_string()],
+            },
+            LaunchOptions::default(),
+        )?;
+        Ok(())
+    }
+
     fn import_registry(&self, bottle: &Bottle, content: &str, tag: &str) -> Result<()> {
         let tmp = bottle.path.join(format!("crossreverse-{tag}.reg"));
         let body = if content.trim_start().starts_with("Windows Registry Editor")
@@ -388,6 +476,7 @@ impl<'a> Installer<'a> {
         report: &mut InstallReport,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<()> {
+        let mut reboot_requested = false;
         // Settings stored in the bottle.
         {
             let _lock = crate::lock::BottleLock::acquire(
@@ -465,6 +554,19 @@ impl<'a> Installer<'a> {
                     )))
                 }
             };
+            match crate::security::scan(self.launcher.settings, &file)? {
+                crate::security::ScanResult::Clean => progress(Progress::Info(format!(
+                    "Antivirus scan of {} passed",
+                    file.file_name().unwrap_or_default().to_string_lossy()
+                ))),
+                crate::security::ScanResult::Skipped => {}
+            }
+            if let Some(w) = &spec.winver {
+                progress(Progress::Info(format!(
+                    "Using Windows version {w} for the installer"
+                )));
+                self.set_winver(bottle_name, w)?;
+            }
             let opts = LaunchOptions {
                 extra_env: spec
                     .env
@@ -523,7 +625,60 @@ impl<'a> Installer<'a> {
                             status: format!("exit code {code}"),
                         });
                     }
+                    reboot_requested |= code == 3010 || code == 1641;
                 }
+            }
+            self.wait(bottle_name)?;
+            if spec.winver.is_some() {
+                let back = r
+                    .winver
+                    .clone()
+                    .or_else(|| bottle.windows_version().map(str::to_string))
+                    .unwrap_or_else(|| "win10".into());
+                self.set_winver(bottle_name, &back)?;
+            }
+        } else if let Some(id) = r.steam_id.as_deref().filter(|_| r.is_steam_game()) {
+            let steam =
+                desktop::windows_to_unix(&bottle.path, "C:\\Program Files (x86)\\Steam\\steam.exe")
+                    .filter(|p| p.is_file())
+                    .ok_or_else(|| {
+                        Error::Unsupported(
+                    "Steam is not installed in this bottle (install the 'steam' recipe first)"
+                        .into(),
+                )
+                    })?;
+            progress(Progress::Info(format!(
+                "Asking Steam to install app {id}; finish in the Steam window"
+            )));
+            let opts = LaunchOptions {
+                detach: true,
+                ..Default::default()
+            };
+            self.run(
+                bottle_name,
+                RunMode::Exe {
+                    program: steam.to_string_lossy().into_owned(),
+                    args: vec![format!("steam://install/{id}")],
+                },
+                opts,
+            )?;
+            report.steam_pending.push(r.name.clone());
+        }
+        for step in &r.run {
+            progress(Progress::Info(format!("Running {}", step.program)));
+            let code = self.run(
+                bottle_name,
+                RunMode::Exe {
+                    program: step.program.clone(),
+                    args: step.args.clone(),
+                },
+                LaunchOptions::default(),
+            )?;
+            if !step.ok_exit_codes.contains(&code) {
+                return Err(Error::CommandFailed {
+                    command: step.program.clone(),
+                    status: format!("exit code {code}"),
+                });
             }
             self.wait(bottle_name)?;
         }
@@ -535,6 +690,35 @@ impl<'a> Installer<'a> {
         {
             progress(Progress::Info("Applying registry settings".into()));
             self.import_registry(&bottle, &step.content, &format!("{}-post{i}", r.id))?;
+        }
+        if r.post_install_reboot || reboot_requested {
+            progress(Progress::Info("Restarting the bottle (wineboot -r)".into()));
+            self.run(
+                bottle_name,
+                RunMode::Exe {
+                    program: "wineboot".into(),
+                    args: vec!["-r".into()],
+                },
+                LaunchOptions::default(),
+            )?;
+            self.wait(bottle_name)?;
+        }
+        if let Some(spec) = r
+            .verify
+            .as_ref()
+            .filter(|v| !v.is_empty() && !r.is_steam_game())
+        {
+            let res = detect::verify(&self.launcher.store.open(Some(bottle_name))?, spec);
+            if !res.ok {
+                return Err(Error::Unsupported(format!(
+                    "{} did not install correctly: {}",
+                    r.name,
+                    res.missing.join("; ")
+                )));
+            }
+            for f in res.found {
+                report.verified.push(format!("{}: {f}", r.name));
+            }
         }
         if !r.compat.is_empty() {
             compat::add_bottle_rules(&bottle.path, &r.compat)?;

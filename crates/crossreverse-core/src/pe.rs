@@ -322,15 +322,32 @@ pub fn to_ico(images: &[IconImage]) -> Vec<u8> {
     out
 }
 
+/// DirectX 9, 8, 7 (DirectDraw / Direct3D retained mode) without any
+/// DXGI-era imports: games that typically ask for classic 4:3 display
+/// modes such as 640x480 and need mode emulation on Mac screens.
+pub fn is_old_directx(info: &PeInfo) -> bool {
+    info.imports_any(&[
+        "d3d9.dll",
+        "d3d8.dll",
+        "ddraw.dll",
+        "d3drm.dll",
+        "d3dim.dll",
+    ]) && !info.imports_any(&[
+        "d3d11.dll",
+        "dxgi.dll",
+        "d3d12.dll",
+        "d3d10.dll",
+        "d3d10_1.dll",
+    ])
+}
+
 /// Guesses a graphics backend from imports: D3D12 → d3dmetal,
 /// D3D9 and older → wined3d, D3D10/11 → None (runtime default is fine).
 pub fn suggested_backend(info: &PeInfo) -> Option<crate::graphics::GraphicsBackend> {
     use crate::graphics::GraphicsBackend;
     if info.imports_any(&["d3d12.dll", "d3d12core.dll"]) {
         Some(GraphicsBackend::D3DMetal)
-    } else if info.imports_any(&["d3d9.dll", "d3d8.dll", "ddraw.dll"])
-        && !info.imports_any(&["d3d11.dll", "dxgi.dll"])
-    {
+    } else if is_old_directx(info) {
         Some(GraphicsBackend::Wined3d)
     } else {
         None
@@ -343,7 +360,7 @@ pub(crate) mod tests {
 
     /// Builds a tiny PE32+ with one section holding an import table and a
     /// resource tree with one icon group (two images).
-    pub fn synthetic_pe() -> Vec<u8> {
+    pub(crate) fn synthetic_pe() -> Vec<u8> {
         let mut d = vec![0u8; 0x400];
         d[0..2].copy_from_slice(b"MZ");
         d[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());

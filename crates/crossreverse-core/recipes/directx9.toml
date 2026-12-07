@@ -1,0 +1,51 @@
+id = "directx9"
+name = "DirectX 9-11 extras (June 2010 redistributable)"
+category = "Runtimes"
+component = true
+description = "D3DX 9/10/11, D3DCompiler, XAudio2, XACT and XInput 1.3 from Microsoft's DirectX End-User Runtime (June 2010)."
+homepage = "https://www.microsoft.com/download/details.aspx?id=8109"
+notes = "Many older games ship these helper DLLs as a dependency. Wine's built-in versions are replaced by Microsoft's for this bottle."
+download_globs = ["directx_Jun2010_redist.exe"]
+
+[installer]
+url = "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe"
+sha256 = "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b"
+file_name = "directx_Jun2010_redist.exe"
+# Only unpacks; DXSETUP below installs.
+args = ["/Q", '/T:C:\windows\temp\directx_jun2010']
+
+[[run]]
+program = 'C:\windows\temp\directx_jun2010\DXSETUP.exe'
+args = ["/silent"]
+
+[dll_overrides]
+d3dx9_24 = "native,builtin"
+d3dx9_25 = "native,builtin"
+d3dx9_26 = "native,builtin"
+d3dx9_27 = "native,builtin"
+d3dx9_28 = "native,builtin"
+d3dx9_29 = "native,builtin"
+d3dx9_30 = "native,builtin"
+d3dx9_31 = "native,builtin"
+d3dx9_32 = "native,builtin"
+d3dx9_33 = "native,builtin"
+d3dx9_34 = "native,builtin"
+d3dx9_35 = "native,builtin"
+d3dx9_36 = "native,builtin"
+d3dx9_37 = "native,builtin"
+d3dx9_38 = "native,builtin"
+d3dx9_39 = "native,builtin"
+d3dx9_40 = "native,builtin"
+d3dx9_41 = "native,builtin"
+d3dx9_42 = "native,builtin"
+d3dx9_43 = "native,builtin"
+d3dx10_43 = "native,builtin"
+d3dx11_42 = "native,builtin"
+d3dx11_43 = "native,builtin"
+d3dcompiler_43 = "native,builtin"
+xinput1_3 = "native,builtin"
+x3daudio1_7 = "native,builtin"
+xaudio2_7 = "native,builtin"
+
+[verify]
+files = ['C:\windows\system32\d3dx9_43.dll']

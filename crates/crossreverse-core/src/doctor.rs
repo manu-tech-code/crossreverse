@@ -1,11 +1,17 @@
-//! Environment checks: Rosetta, runtimes, D3DMetal, components, bottles and
-//! required macOS tools. CrossOver shows a "Rosetta installation" sheet when
-//! Rosetta is missing; crossreverse reports the exact command to run, but
-//! never installs system software itself.
+//! Environment checks: Rosetta, runtimes, D3DMetal, Metal GPU, disk space,
+//! components (and their DLL hashes), bottles (missing system files,
+//! pending upgrades) and required macOS tools (CrossOver: `cxdiag`).
+//!
+//! Checks carry an optional [`Fix`]. CrossOver shows a "Rosetta
+//! installation" sheet; `crossreverse doctor --fix` (or the GUI's Fix
+//! button) applies fixes only when the user asks: installing Rosetta with
+//! `softwareupdate`, repairing bottles, writing component manifests and
+//! refreshing recipes.
 
 use std::path::Path;
 use std::process::Command;
 
+use crate::error::{Error, Result};
 use crate::runtime::RuntimeRegistry;
 use crate::settings::Settings;
 use crate::store::BottleStore;
@@ -24,6 +30,27 @@ pub struct Check {
     pub detail: String,
     /// A command or step the user can take.
     pub fix: Option<String>,
+    /// What `doctor --fix` can do automatically.
+    pub action: Option<Fix>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fix {
+    InstallRosetta,
+    RepairBottle(String),
+    WriteManifest(String),
+    UpdateRecipes,
+}
+
+impl Fix {
+    pub fn describe(&self) -> String {
+        match self {
+            Fix::InstallRosetta => "install Rosetta 2".into(),
+            Fix::RepairBottle(b) => format!("repair bottle '{b}'"),
+            Fix::WriteManifest(c) => format!("record DLL hashes for component '{c}'"),
+            Fix::UpdateRecipes => "download the recipe feed".into(),
+        }
+    }
 }
 
 fn check(name: &str, status: Status, detail: impl Into<String>, fix: Option<&str>) -> Check {
@@ -32,6 +59,103 @@ fn check(name: &str, status: Status, detail: impl Into<String>, fix: Option<&str
         status,
         detail: detail.into(),
         fix: fix.map(str::to_string),
+        action: None,
+    }
+}
+
+impl Check {
+    fn with(mut self, action: Fix) -> Self {
+        self.action = Some(action);
+        self
+    }
+}
+
+/// Free bytes on the volume holding `p` (or its nearest existing parent).
+pub fn free_space(p: &Path) -> Option<u64> {
+    let mut p = p.to_path_buf();
+    while !p.exists() {
+        if !p.pop() {
+            return None;
+        }
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// GPU names and their Metal support line from system_profiler.
+pub fn metal_support() -> Vec<(String, Option<String>)> {
+    let out = Command::new("/usr/sbin/system_profiler")
+        .arg("SPDisplaysDataType")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut gpus: Vec<(String, Option<String>)> = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("Chipset Model:") {
+            gpus.push((v.trim().to_string(), None));
+        } else if let Some(v) = t
+            .strip_prefix("Metal Support:")
+            .or_else(|| t.strip_prefix("Metal Family:"))
+        {
+            if let Some(g) = gpus.last_mut() {
+                g.1 = Some(v.trim().to_string());
+            }
+        }
+    }
+    gpus
+}
+
+/// Installs Rosetta 2, asking for an administrator password if needed.
+pub fn install_rosetta() -> Result<()> {
+    let st = Command::new("/usr/sbin/softwareupdate")
+        .args(["--install-rosetta", "--agree-to-license"])
+        .status();
+    if st.map(|s| s.success()).unwrap_or(false) && rosetta_available() {
+        return Ok(());
+    }
+    crate::maintenance::run_as_admin(&format!("/usr/sbin/{ROSETTA_FIX}"))?;
+    if rosetta_available() {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(
+            "Rosetta 2 is still not available".into(),
+        ))
+    }
+}
+
+/// Applies one fix. Returns a short report.
+pub fn apply(
+    fix: &Fix,
+    settings: &mut Settings,
+    store: &BottleStore,
+    runtimes: &RuntimeRegistry,
+) -> Result<String> {
+    match fix {
+        Fix::InstallRosetta => install_rosetta().map(|_| "Rosetta 2 installed".into()),
+        Fix::RepairBottle(name) => {
+            let l = crate::launcher::Launcher::new(settings, store, runtimes);
+            let r = crate::maintenance::repair(&l, name)?;
+            Ok(format!(
+                "bottle '{name}': {} missing system files before, {} after",
+                r.missing_before.len(),
+                r.missing_after.len()
+            ))
+        }
+        Fix::WriteManifest(c) => {
+            let n = runtimes.component(c)?.write_manifest()?;
+            Ok(format!("component '{c}': recorded {n} file hashes"))
+        }
+        Fix::UpdateRecipes => {
+            let r = crate::feed::update(settings, &mut |_| {})?;
+            settings.save()?;
+            Ok(format!("{} recipes downloaded", r.recipes))
+        }
     }
 }
 
@@ -100,11 +224,54 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
             None,
         ));
     } else {
+        out.push(
+            check(
+                "Rosetta 2",
+                Status::Fail,
+                "not installed: Wine for macOS is x86_64 and needs Rosetta",
+                Some(ROSETTA_FIX),
+            )
+            .with(Fix::InstallRosetta),
+        );
+    }
+    let major = crate::launcher::macos_major();
+    if major > 0 && major < 13 {
         out.push(check(
-            "Rosetta 2",
-            Status::Fail,
-            "not installed: Wine for macOS is x86_64 and needs Rosetta",
-            Some(ROSETTA_FIX),
+            "macOS version",
+            Status::Warn,
+            format!("macOS {major}: D3DMetal and DXMT need macOS 13 or later"),
+            Some("update macOS in System Settings"),
+        ));
+    }
+    let gpus = metal_support();
+    if !gpus.is_empty() {
+        let metal: Vec<String> = gpus
+            .iter()
+            .map(|(n, m)| format!("{n} ({})", m.as_deref().unwrap_or("no Metal")))
+            .collect();
+        let ok = gpus.iter().any(|(_, m)| m.is_some());
+        out.push(check(
+            "GPU",
+            if ok { Status::Ok } else { Status::Warn },
+            metal.join(", "),
+            (!ok).then_some("graphics backends need a Metal-capable GPU"),
+        ));
+    }
+    let root = store.primary_root();
+    if let Some(free) = free_space(root) {
+        let gb = free as f64 / 1e9;
+        let status = if gb < 2.0 {
+            Status::Fail
+        } else if gb < 10.0 {
+            Status::Warn
+        } else {
+            Status::Ok
+        };
+        out.push(check(
+            "disk space",
+            status,
+            format!("{gb:.1} GB free for bottles"),
+            (status != Status::Ok).then_some("free up disk space; games need tens of GB"),
         ));
     }
 
@@ -165,13 +332,73 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
         ),
     ));
     for c in runtimes.components() {
-        let ok = c.dir64().is_some() || c.dir32().is_some();
-        out.push(check(
-            &format!("component {}", c.name),
-            if ok { Status::Ok } else { Status::Fail },
-            c.root.display().to_string(),
-            (!ok).then_some("re-add it with `crossreverse component add`"),
-        ));
+        let ok = c.dir64().is_some()
+            || c.dir32().is_some()
+            || (c.name == "moltenvk" && crate::graphics::moltenvk_icd(&c).is_some());
+        if !ok {
+            out.push(check(
+                &format!("component {}", c.name),
+                Status::Fail,
+                c.root.display().to_string(),
+                Some("re-add it with `crossreverse component add`"),
+            ));
+            continue;
+        }
+        match c.verify_manifest() {
+            Ok(Some(p)) if p.is_empty() => out.push(check(
+                &format!("component {}", c.name),
+                Status::Ok,
+                format!("{} (DLL hashes match)", c.root.display()),
+                None,
+            )),
+            Ok(Some(p)) => out.push(
+                check(
+                    &format!("component {}", c.name),
+                    Status::Warn,
+                    format!("files changed since it was added: {}", p.join(", ")),
+                    Some("reinstall it, or accept the change with `crossreverse component verify NAME --update`"),
+                )
+                .with(Fix::WriteManifest(c.name.clone())),
+            ),
+            Ok(None) => out.push(
+                check(
+                    &format!("component {}", c.name),
+                    Status::Warn,
+                    format!("{} (no DLL hash manifest)", c.root.display()),
+                    Some("crossreverse component verify NAME --update"),
+                )
+                .with(Fix::WriteManifest(c.name.clone())),
+            ),
+            Err(e) => out.push(check(
+                &format!("component {}", c.name),
+                Status::Warn,
+                e.to_string(),
+                None,
+            )),
+        }
+    }
+    if crate::feed::feed_url(settings).is_some() {
+        let age = crate::feed::last_updated(settings).map(|t| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .saturating_sub(t)
+                / 86_400
+        });
+        let stale = age.is_none_or(|d| d > 14);
+        out.push(
+            check(
+                "recipe feed",
+                if stale { Status::Warn } else { Status::Ok },
+                match age {
+                    Some(d) => format!("last updated {d} day(s) ago"),
+                    None => "never downloaded".into(),
+                },
+                stale.then_some("crossreverse recipes update"),
+            )
+            .with(Fix::UpdateRecipes),
+        );
     }
 
     match store.list() {
@@ -180,22 +407,42 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
                 let rt = runtimes.resolve(b.runtime_name(), settings.default_runtime());
                 match rt {
                     Ok(rt) => {
-                        let stale = b.runtime_stamp() != Some(rt.stamp().as_str());
-                        out.push(check(
-                            &format!("bottle {}", b.name),
-                            Status::Ok,
-                            format!(
-                                "{} on {}{}",
-                                b.template().unwrap_or("?"),
-                                rt.name,
-                                if stale {
-                                    " (will update on next launch)"
-                                } else {
-                                    ""
-                                }
-                            ),
-                            None,
-                        ));
+                        let stale = b.runtime_stamp() != Some(rt.stamp().as_str())
+                            || b.template_revision() < crate::template::TEMPLATE_REVISION;
+                        let missing = crate::maintenance::missing_placeholders(&rt.root, &b);
+                        let detail = format!(
+                            "{} on {}{}{}",
+                            b.template().unwrap_or("?"),
+                            rt.name,
+                            if b.is_managed() { ", shared" } else { "" },
+                            if stale {
+                                " (will update on next launch)"
+                            } else {
+                                ""
+                            }
+                        );
+                        if missing.is_empty() || b.is_managed() {
+                            out.push(check(
+                                &format!("bottle {}", b.name),
+                                Status::Ok,
+                                detail,
+                                None,
+                            ));
+                        } else {
+                            out.push(
+                                check(
+                                    &format!("bottle {}", b.name),
+                                    Status::Warn,
+                                    format!(
+                                        "{detail}; {} Windows system files missing (e.g. {}), possibly removed by anti-virus",
+                                        missing.len(),
+                                        missing[0]
+                                    ),
+                                    Some("crossreverse bottle repair NAME"),
+                                )
+                                .with(Fix::RepairBottle(b.name.clone())),
+                            );
+                        }
                     }
                     Err(e) => out.push(check(
                         &format!("bottle {}", b.name),
@@ -209,6 +456,14 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
         Err(e) => out.push(check("bottles", Status::Fail, e.to_string(), None)),
     }
 
+    if let Some(cmd) = crate::security::antivirus_command(settings) {
+        out.push(check(
+            "antivirus scan",
+            Status::Ok,
+            format!("installers are scanned with: {cmd}"),
+            None,
+        ));
+    }
     for tool in [
         "/usr/bin/osacompile",
         "/usr/bin/sips",

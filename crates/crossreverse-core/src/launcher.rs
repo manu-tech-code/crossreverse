@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::bottle::{Bottle, WineArch, BOTTLE_MARKER, SECTION_BOTTLE};
+use crate::bottle::{
+    Bottle, WineArch, BOTTLE_MARKER, FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES,
+    FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE,
+};
 use crate::compat::{CompatRule, RuleSet};
 use crate::error::{Error, IoContext, Result};
 use crate::graphics::{self, BackendPlan, GraphicsBackend, ACTIVE_BACKEND_VAR, BACKEND_VAR};
@@ -22,7 +25,7 @@ use crate::lock::BottleLock;
 use crate::runtime::{RuntimeRegistry, WineRuntime};
 use crate::settings::Settings;
 use crate::store::BottleStore;
-use crate::template::Template;
+use crate::template::{Template, UpgradeStep, TEMPLATE_REVISION};
 
 /// What to run inside the bottle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +89,56 @@ pub struct PreparedLaunch {
     pub needs_upgrade: bool,
     /// Id of the compatibility rule applied, if any.
     pub compat_rule: Option<String>,
+    /// Classic-resolution emulation to write into the prefix before running
+    /// (`Some(on)`), or `None` to leave it as it is. Only set when the
+    /// runtime supports it.
+    pub mode_emulation: Option<bool>,
+    /// The program imports DirectX 9/8/DirectDraw only.
+    pub old_directx: bool,
+    /// Backend picked by "best graphics backend" from the program's imports.
+    pub auto_backend: Option<GraphicsBackend>,
+    /// Template migrations to apply before running.
+    pub template_steps: Vec<UpgradeStep>,
+    /// High-resolution (Retina) mode to write into the prefix registry.
+    pub retina_update: Option<bool>,
     pub warnings: Vec<String>,
+}
+
+/// The Unix file a run mode will execute, for import inspection.
+fn program_file(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
+    let p = match mode {
+        RunMode::Exe { program, .. } => program.clone(),
+        RunMode::Start { document } if document.to_ascii_lowercase().ends_with(".lnk") => {
+            fs::read(document)
+                .ok()
+                .and_then(|d| crate::lnk::parse(&d))
+                .and_then(|l| l.target)?
+        }
+        _ => return None,
+    };
+    if p.starts_with('/') {
+        Some(PathBuf::from(p)).filter(|f| f.is_file())
+    } else if p.contains(':') {
+        crate::desktop::windows_to_unix(&bottle.path, &p).filter(|f| f.is_file())
+    } else {
+        None
+    }
+}
+
+/// Major macOS version (e.g. 14 for Sonoma), 0 when unknown.
+pub fn macos_major() -> u32 {
+    Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|m| m.parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 pub struct Launcher<'a> {
@@ -153,6 +205,23 @@ impl<'a> Launcher<'a> {
             args.extend(r.append_args.iter().cloned());
         }
 
+        // Classic resolutions: old 4:3 games ask for 640x480 and friends,
+        // which Mac screens do not offer. Wine 10+ can fake those modes.
+        let old_directx = program_unix_path(&bottle, &mode)
+            .and_then(|p| crate::pe::info_from_file(&p))
+            .is_some_and(|i| crate::pe::is_old_directx(&i));
+        let wanted = bottle
+            .mode_emulation()
+            .or_else(|| old_directx.then_some(true));
+        let mode_emulation = match wanted {
+            Some(true) if !runtime.supports_mode_emulation() => {
+                warnings.push(self.mode_emulation_warning(&bottle, &runtime, old_directx));
+                None
+            }
+            Some(false) if !runtime.supports_mode_emulation() => None,
+            w => w,
+        };
+
         // Graphics backend: requested → resolved, falling back to the runtime
         // default with a warning (CrossOver logs "%s was set as the graphics
         // backend but it is unusable" and does the same).
@@ -169,7 +238,17 @@ impl<'a> Launcher<'a> {
         };
         let component = |n: &str| self.runtimes.component(n);
         let default = graphics::default_backend(&runtime);
-        let plan = match requested {
+        // "Automatically use the best graphics backend" (bottle setting).
+        let auto_backend = if requested.is_none() && bottle.flag(FLAG_AUTO_GRAPHICS) == Some(true) {
+            program_file(&bottle, &mode)
+                .and_then(|f| crate::pe::info_from_file(&f))
+                .and_then(|info| {
+                    graphics::best_backend(&info, &runtime, |n| self.runtimes.component(n).is_ok())
+                })
+        } else {
+            None
+        };
+        let plan = match requested.or(auto_backend) {
             Some(b) => match graphics::resolve(b, &runtime, win64, component) {
                 Ok(p) => p,
                 Err(e) => {
@@ -191,6 +270,47 @@ impl<'a> Launcher<'a> {
 
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         let mut env_remove: Vec<String> = vec!["PYTHONPATH".into(), "WINEDLLPATH".into()];
+        // 0. Backend defaults, so the bottle can override them.
+        for (k, v) in &plan.env {
+            env.insert(k.clone(), v.clone());
+        }
+        if matches!(
+            plan.backend,
+            GraphicsBackend::Dxvk | GraphicsBackend::MoltenVk
+        ) {
+            if let Some(icd) = self
+                .runtimes
+                .component("moltenvk")
+                .ok()
+                .and_then(|c| graphics::moltenvk_icd(&c))
+            {
+                let icd = icd.to_string_lossy().into_owned();
+                env.insert("VK_DRIVER_FILES".into(), icd.clone());
+                env.insert("VK_ICD_FILENAMES".into(), icd);
+            }
+        }
+        if bottle.flag(FLAG_METAL_HUD) == Some(true) {
+            env.insert("MTL_HUD_ENABLED".into(), "1".into());
+        }
+        let mut extra_overrides: Vec<(String, String)> = Vec::new();
+        if bottle.flag(FLAG_DLSS) == Some(true) {
+            if !plan.backend.supports_dlss() {
+                warnings.push(format!(
+                    "DLSS needs the D3DMetal or DXMT backend, not {}",
+                    plan.backend
+                ));
+            } else if !crate::doctor::is_apple_silicon() || macos_major() < 14 {
+                warnings.push("DLSS needs Apple silicon and macOS 14 (Sonoma) or later".into());
+            } else if plan.backend == GraphicsBackend::D3DMetal {
+                // GPTK's D3DMetal maps DLSS onto MetalFX.
+                env.insert("D3DM_ENABLE_METALFX".into(), "1".into());
+                extra_overrides.push(("nvapi64".into(), "b".into()));
+                extra_overrides.push(("nvngx".into(), "b".into()));
+            } else {
+                // DXMT ships nvapi64/nvngx and maps DLSS onto MetalFX.
+                env.insert("DXMT_ENABLE_NVEXT".into(), "1".into());
+            }
+        }
         // 1. Bottle variables first so computed values below win.
         for (k, v) in &bottle_env {
             env.insert(k.clone(), v.clone());
@@ -252,6 +372,7 @@ impl<'a> Launcher<'a> {
         env.insert("WINEDEBUG".into(), debug);
         let overrides = merge_dll_overrides(&[
             plan.overrides.clone(),
+            extra_overrides,
             bottle.dll_overrides(),
             parse_dll_overrides(&bottle_val("WINEDLLOVERRIDES").unwrap_or_default()),
             parse_dll_overrides(
@@ -289,6 +410,17 @@ impl<'a> Launcher<'a> {
         let argv = build_argv(&runtime, &mode);
         let needs_upgrade =
             !opts.no_upgrade && bottle.runtime_stamp() != Some(runtime.stamp().as_str());
+        let template_steps = if opts.no_upgrade || !mode.runs_wine() || bottle.is_managed() {
+            Vec::new()
+        } else {
+            crate::template::upgrade_steps(bottle.template_revision())
+        };
+        let want_retina = bottle.flag(FLAG_HIGH_RES).unwrap_or(false);
+        let applied_retina = bottle.flag(FLAG_HIGH_RES_APPLIED).unwrap_or(false);
+        let retina_update = (mode.runs_wine()
+            && !matches!(mode, RunMode::Wineserver { .. })
+            && want_retina != applied_retina)
+            .then_some(want_retina);
         Ok(PreparedLaunch {
             bottle,
             runtime,
@@ -303,12 +435,136 @@ impl<'a> Launcher<'a> {
             detach: opts.detach,
             needs_upgrade,
             compat_rule: rule.map(|r| r.id),
+            mode_emulation,
+            old_directx,
+            auto_backend,
+            template_steps,
+            retina_update,
             warnings,
         })
     }
 
+    fn mode_emulation_warning(&self, bottle: &Bottle, runtime: &WineRuntime, old: bool) -> String {
+        let why = if old {
+            "this is an old DirectX game and may quit with an \"unsupported resolution\" error"
+        } else {
+            "the bottle asks for classic-resolution emulation"
+        };
+        let fix = match self.runtimes.mode_emulation_runtime() {
+            Some(m) => format!(
+                "run `crossreverse bottle set {} emulate-modes on` to move the bottle to '{}'",
+                bottle.name, m.name
+            ),
+            None => "install Wine 10 or later (e.g. `crossreverse runtime install`) to fix it"
+                .to_string(),
+        };
+        format!(
+            "{why}, but runtime '{}' can't fake classic resolutions like 640x480 (needs Wine 10+); {fix}",
+            runtime.name
+        )
+    }
+
+    /// Sets a bottle's classic-resolution emulation (`None` = automatic).
+    /// Turning it on when the bottle's runtime is too old moves the bottle to
+    /// a runtime that supports it (its prefix is upgraded on the next
+    /// launch) and returns that runtime's name.
+    pub fn set_mode_emulation(
+        &self,
+        bottle_name: &str,
+        value: Option<bool>,
+    ) -> Result<Option<String>> {
+        let mut bottle = self.store.open(Some(bottle_name))?;
+        let _lock = BottleLock::acquire(&bottle.path)?;
+        bottle.reload()?;
+        let mut moved = None;
+        if value == Some(true) {
+            let current = self.runtime_for(&bottle, None)?;
+            if !current.supports_mode_emulation() {
+                let modern = self.runtimes.mode_emulation_runtime().ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "runtime '{}' can't emulate classic resolutions and no Wine 10+ runtime is installed",
+                        current.name
+                    ))
+                })?;
+                if bottle.arch() == WineArch::Win32 && !modern.supports_win32_prefix() {
+                    return Err(Error::Unsupported(format!(
+                        "runtime '{}' does not support 32-bit bottles",
+                        modern.name
+                    )));
+                }
+                bottle.set_bottle_value("Runtime", &modern.name);
+                moved = Some(modern.name);
+            }
+        }
+        bottle.set_mode_emulation(value);
+        bottle.save()?;
+        Ok(moved)
+    }
+
+    /// Runs a helper command (`wine <args>`) with the launch's environment.
+    fn helper(&self, p: &PreparedLaunch, args: &[&str], what: &str) -> Result<()> {
+        let mut h = p.clone();
+        h.argv = std::iter::once(p.runtime.wine.clone().into_os_string())
+            .chain(args.iter().map(OsString::from))
+            .collect();
+        h.detach = false;
+        run_checked(&h, what)
+    }
+
+    /// Applies template migrations (caller holds the lock). Returns
+    /// whether launchers need rebuilding.
+    fn apply_template_steps(&self, p: &mut PreparedLaunch) -> Result<bool> {
+        let mut resync = false;
+        let mut notes = Vec::new();
+        for step in p.template_steps.clone() {
+            match step {
+                UpgradeStep::EnsureMenuMode => {
+                    if p.bottle.config.get(SECTION_BOTTLE, "MenuMode").is_none() {
+                        p.bottle.set_bottle_value("MenuMode", "install");
+                    }
+                }
+                UpgradeStep::ReapplyWindowsVersion => {
+                    if let Some(t) = p
+                        .bottle
+                        .template()
+                        .and_then(|t| crate::template::find(t).ok())
+                    {
+                        let v = p
+                            .bottle
+                            .windows_version()
+                            .unwrap_or(t.windows_version)
+                            .to_string();
+                        self.helper(p, &["winecfg", "-v", &v], "winecfg -v")?;
+                    }
+                }
+                UpgradeStep::RefreshBackendLinks => {
+                    for comp in ["dxvk", "dxmt", "moltenvk"] {
+                        if let Ok(c) = self.runtimes.component(comp) {
+                            if let Ok(Some(problems)) = c.verify_manifest() {
+                                notes.extend(
+                                    problems
+                                        .into_iter()
+                                        .map(|x| format!("component {comp}: {x}")),
+                                );
+                            }
+                        }
+                    }
+                }
+                UpgradeStep::ResyncLaunchers => resync = true,
+            }
+        }
+        p.bottle
+            .set_bottle_value("TemplateRevision", &TEMPLATE_REVISION.to_string());
+        if !notes.is_empty() {
+            p.warnings.extend(notes.iter().cloned());
+            log_hook_problems(&p.bottle, notes);
+        }
+        Ok(resync)
+    }
+
     /// Runs a prepared launch and waits for it.
     pub fn execute(&self, mut p: PreparedLaunch) -> Result<ExitStatus> {
+        let mut resync = false;
         {
             let _lock = BottleLock::acquire(&p.bottle.path)?;
             p.bottle.reload()?;
@@ -339,14 +595,78 @@ impl<'a> Launcher<'a> {
                     ),
                 );
             }
+            if !p.template_steps.is_empty() {
+                resync = self.apply_template_steps(&mut p)?;
+                dirty = true;
+            }
+            if let Some(on) = p.retina_update {
+                let (mode, dpi) = if on { ("y", "192") } else { ("n", "96") };
+                self.helper(
+                    &p,
+                    &[
+                        "reg",
+                        "add",
+                        "HKCU\\Software\\Wine\\Mac Driver",
+                        "/v",
+                        "RetinaMode",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        mode,
+                        "/f",
+                    ],
+                    "reg add RetinaMode",
+                )?;
+                self.helper(
+                    &p,
+                    &[
+                        "reg",
+                        "add",
+                        "HKCU\\Control Panel\\Desktop",
+                        "/v",
+                        "LogPixels",
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        dpi,
+                        "/f",
+                    ],
+                    "reg add LogPixels",
+                )?;
+                p.bottle.set_flag(FLAG_HIGH_RES_APPLIED, Some(on));
+                dirty = true;
+            }
             let links = if p.plan.links.is_empty() {
                 None
             } else {
                 Some(&p.plan)
             };
             dirty |= p.bottle.apply_backend_links(links)?;
+            if let Some(on) = p.mode_emulation {
+                if p.bottle.mode_emulation_applied() != Some(on) {
+                    let mut reg = p.clone();
+                    reg.detach = false;
+                    reg.argv = mode_emulation_argv(&p.runtime, on);
+                    run_checked(&reg, "reg add EmulateModeset")?;
+                    p.bottle
+                        .set_bottle_value("EmulateModesApplied", if on { "on" } else { "off" });
+                    dirty = true;
+                }
+            }
             if dirty {
                 p.bottle.save()?;
+            }
+        }
+        if resync
+            && p.bottle
+                .desktopdata()
+                .join(crate::desktop::LAUNCHERS_STATE)
+                .exists()
+        {
+            if let Err(e) =
+                crate::desktop::sync(&p.bottle, &self.settings.launchers_dir(), &cli_executable())
+            {
+                log_hook_problems(&p.bottle, vec![format!("launcher resync failed: {e}")]);
             }
         }
         let mut child = spawn(&p)?;
@@ -428,6 +748,12 @@ impl<'a> Launcher<'a> {
         bottle.config.set(SECTION_BOTTLE, "Runtime", &runtime.name);
         // Keep launchers in sync after programs run (CrossOver MenuMode).
         bottle.config.set(SECTION_BOTTLE, "MenuMode", "install");
+        bottle.config.set(
+            SECTION_BOTTLE,
+            "TemplateRevision",
+            &TEMPLATE_REVISION.to_string(),
+        );
+        bottle.config.set(SECTION_BOTTLE, FLAG_AUTO_GRAPHICS, "on");
         if let Some(d) = description {
             bottle.config.set(SECTION_BOTTLE, "Description", d);
         }
@@ -525,6 +851,51 @@ fn build_argv(rt: &WineRuntime, mode: &RunMode) -> Vec<OsString> {
         }
     }
     v
+}
+
+/// `wine reg add HKCU\Software\Wine\X11 Driver /v EmulateModeset ...`;
+/// win32u reads this key for every display driver, the Mac one included.
+fn mode_emulation_argv(rt: &WineRuntime, on: bool) -> Vec<OsString> {
+    [
+        "reg",
+        "add",
+        r"HKCU\Software\Wine\X11 Driver",
+        "/v",
+        "EmulateModeset",
+        "/t",
+        "REG_SZ",
+        "/d",
+        if on { "y" } else { "n" },
+        "/f",
+    ]
+    .iter()
+    .fold(vec![rt.wine.clone().into_os_string()], |mut v, a| {
+        v.push(a.into());
+        v
+    })
+}
+
+/// The Unix path of the program a launch runs, when it can be found:
+/// a Unix path, a Windows path inside the bottle, or a `.lnk` target.
+fn program_unix_path(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
+    let resolve = |prog: &str| {
+        let p = Path::new(prog);
+        if p.is_absolute() && p.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            crate::desktop::windows_to_unix(&bottle.path, prog).filter(|p| p.is_file())
+        }
+    };
+    match mode {
+        RunMode::Exe { program, .. } => resolve(program),
+        RunMode::Start { document } if document.to_ascii_lowercase().ends_with(".lnk") => {
+            let data = fs::read(document)
+                .ok()
+                .or_else(|| fs::read(resolve(document)?).ok())?;
+            resolve(&crate::lnk::parse(&data)?.target?)
+        }
+        _ => None,
+    }
 }
 
 fn command(p: &PreparedLaunch) -> Command {
@@ -701,6 +1072,115 @@ mod tests {
             store,
             runtimes,
         }
+    }
+
+    /// Adds a Wine 10+ style runtime whose `wine` logs its arguments.
+    fn add_modern_runtime(e: &mut Env) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root = e._t.path().join("modern");
+        fake_runtime(&root, &["wine", "wineserver"], &["wined3d.so"], &[]);
+        fs::write(
+            root.join("lib/wine/x86_64-unix/win32u.so"),
+            b"Software\\Wine\\X11 Driver\0EmulateModeset\0",
+        )
+        .unwrap();
+        let log = e._t.path().join("wine.log");
+        let wine = root.join("bin/wine");
+        fs::write(
+            &wine,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&wine, fs::Permissions::from_mode(0o755)).unwrap();
+        e.runtimes.add("modern", &root).unwrap();
+        log
+    }
+
+    fn old_game(e: &Env) -> String {
+        let exe = e._t.path().join("oldgame.exe");
+        let pe = crate::pe::tests::synthetic_pe();
+        let i = pe.windows(9).position(|w| w == b"D3D12.dll").unwrap();
+        let mut pe = pe;
+        pe[i..i + 9].copy_from_slice(b"DDRAW.dll");
+        fs::write(&exe, pe).unwrap();
+        exe.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn old_directx_games_get_classic_resolutions() {
+        let mut e = setup(&["wined3d.so"], &[]);
+        let game = old_game(&e);
+        let run = |program: &str| RunMode::Exe {
+            program: program.into(),
+            args: vec![],
+        };
+        let opts = LaunchOptions::default();
+
+        // Only an old runtime: warn and point at the fix.
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let p = l.prepare(Some("b"), run(&game), &opts).unwrap();
+        assert!(p.old_directx && p.mode_emulation.is_none());
+        assert!(
+            p.warnings.iter().any(|w| w.contains("install Wine 10")),
+            "{:?}",
+            p.warnings
+        );
+        assert!(l.set_mode_emulation("b", Some(true)).is_err());
+
+        let log = add_modern_runtime(&mut e);
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let p = l.prepare(Some("b"), run(&game), &opts).unwrap();
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("bottle set b emulate-modes on") && w.contains("'modern'")),
+            "{:?}",
+            p.warnings
+        );
+
+        // Turning it on moves the bottle to the modern runtime.
+        assert_eq!(
+            l.set_mode_emulation("b", Some(true)).unwrap().as_deref(),
+            Some("modern")
+        );
+        let b = e.store.open(Some("b")).unwrap();
+        assert_eq!(b.runtime_name(), Some("modern"));
+        assert_eq!(b.mode_emulation(), Some(true));
+        assert_eq!(l.set_mode_emulation("b", None).unwrap(), None);
+
+        // Automatic: on for the old game, untouched for anything else.
+        let p = l.prepare(Some("b"), run("notepad"), &opts).unwrap();
+        assert_eq!(p.mode_emulation, None);
+        let p = l.prepare(Some("b"), run(&game), &opts).unwrap();
+        assert_eq!(p.mode_emulation, Some(true));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+
+        // Executing writes the registry value once, then remembers it.
+        l.execute(p).unwrap();
+        let p = l.prepare(Some("b"), run(&game), &opts).unwrap();
+        l.execute(p).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls
+                .matches(
+                    "reg add HKCU\\Software\\Wine\\X11 Driver /v EmulateModeset /t REG_SZ /d y /f"
+                )
+                .count(),
+            1,
+            "{calls}"
+        );
+        assert_eq!(calls.matches("oldgame.exe").count(), 2, "{calls}");
+        let b = e.store.open(Some("b")).unwrap();
+        assert_eq!(b.mode_emulation_applied(), Some(true));
+
+        // Explicitly off writes "n".
+        l.set_mode_emulation("b", Some(false)).unwrap();
+        let p = l.prepare(Some("b"), run(&game), &opts).unwrap();
+        assert_eq!(p.mode_emulation, Some(false));
+        l.execute(p).unwrap();
+        assert!(fs::read_to_string(&log)
+            .unwrap()
+            .contains("EmulateModeset /t REG_SZ /d n /f"));
     }
 
     #[test]
@@ -885,5 +1365,74 @@ mod tests {
         let id = new_bottle_id(1_700_000_000);
         assert_eq!(id.len(), 36);
         assert_eq!(id.matches('-').count(), 4);
+    }
+
+    #[test]
+    fn graphics_switches_auto_backend_and_upgrades() {
+        let e = setup(
+            &["wined3d.so", "winevulkan.so", "d3d11.so"],
+            &["lib/external/D3DMetal.framework"],
+        );
+        let mut b = e.store.open(Some("b")).unwrap();
+        // A D3D12 program next to the bottle (the synthetic PE imports D3D12.dll).
+        let pe = crate::pe::tests::synthetic_pe();
+        let exe = b.path.join("game.exe");
+        fs::write(&exe, &pe).unwrap();
+        b.set_flag(FLAG_AUTO_GRAPHICS, Some(true));
+        b.set_flag(FLAG_METAL_HUD, Some(true));
+        b.set_flag(FLAG_HIGH_RES, Some(true));
+        b.set_flag(FLAG_DLSS, Some(true));
+        b.save().unwrap();
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Exe {
+                    program: exe.to_string_lossy().into_owned(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(p.env["MTL_HUD_ENABLED"], "1");
+        assert_eq!(p.retina_update, Some(true));
+        // Bottle predates template revisions: all steps pending.
+        assert_eq!(p.template_steps.len(), 4);
+        assert_eq!(p.backend, GraphicsBackend::D3DMetal);
+        // DLSS either applies or explains why not.
+        assert!(
+            p.env.contains_key("D3DM_ENABLE_METALFX")
+                || p.warnings.iter().any(|w| w.contains("DLSS")),
+            "{:?}",
+            p.warnings
+        );
+
+        // MoltenVK backend: wined3d's Vulkan renderer (needs a runtime with
+        // wined3d, which GPTK replaces).
+        let e = setup(&["wined3d.so", "winevulkan.so"], &[]);
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let mut b = e.store.open(Some("b")).unwrap();
+        b.set_flag(FLAG_DLSS, Some(true));
+        b.set_graphics_backend(Some(GraphicsBackend::MoltenVk));
+        b.set_bottle_value("TemplateRevision", &TEMPLATE_REVISION.to_string());
+        b.save().unwrap();
+        let p = l
+            .prepare(
+                Some("b"),
+                RunMode::Exe {
+                    program: "notepad".into(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(p.backend, GraphicsBackend::MoltenVk);
+        assert_eq!(p.env["WINE_D3D_CONFIG"], "renderer=vulkan");
+        assert!(p
+            .warnings
+            .iter()
+            .any(|w| w.contains("DLSS needs the D3DMetal")));
+        assert_eq!(p.retina_update, None);
+        assert!(p.template_steps.is_empty());
     }
 }

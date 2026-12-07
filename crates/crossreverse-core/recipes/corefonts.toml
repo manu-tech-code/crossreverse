@@ -1,0 +1,141 @@
+# Microsoft "Core fonts for the Web" (1998-2002 EULA allows redistribution of the original installers).
+[[recipes]]
+id = "corefonts"
+name = "Microsoft Core Fonts"
+category = "Runtimes"
+component = true
+description = "Arial, Times New Roman, Courier New, Verdana and the other core fonts many programs expect."
+homepage = "https://corefonts.sourceforge.net"
+dependencies = ["corefont-arial", "corefont-arialb", "corefont-times", "corefont-courie", "corefont-verdan", "corefont-georgi", "corefont-trebuc", "corefont-comic", "corefont-impact", "corefont-webdin", "corefont-andale"]
+
+[[recipes]]
+id = "corefont-arial"
+name = "Font: Arial"
+category = "Runtimes"
+component = true
+description = "The Arial font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/arial32.exe"
+sha256 = "85297a4d146e9c87ac6f74822734bdee5f4b2a722d7eaa584b7f2cbf76f478f6"
+file_name = "arial32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-arialb"
+name = "Font: Arial Black"
+category = "Runtimes"
+component = true
+description = "The Arial Black font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/arialb32.exe"
+sha256 = "a425f0ffb6a1a5ede5b979ed6177f4f4f4fdef6ae7c302a7b7720ef332fec0a8"
+file_name = "arialb32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-times"
+name = "Font: Times New Roman"
+category = "Runtimes"
+component = true
+description = "The Times New Roman font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/times32.exe"
+sha256 = "db56595ec6ef5d3de5c24994f001f03b2a13e37cee27bc25c58f6f43e8f807ab"
+file_name = "times32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-courie"
+name = "Font: Courier New"
+category = "Runtimes"
+component = true
+description = "The Courier New font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/courie32.exe"
+sha256 = "bb511d861655dde879ae552eb86b134d6fae67cb58502e6ff73ec5d9151f3384"
+file_name = "courie32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-verdan"
+name = "Font: Verdana"
+category = "Runtimes"
+component = true
+description = "The Verdana font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/verdan32.exe"
+sha256 = "c1cb61255e363166794e47664e2f21af8e3a26cb6346eb8d2ae2fa85dd5aad96"
+file_name = "verdan32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-georgi"
+name = "Font: Georgia"
+category = "Runtimes"
+component = true
+description = "The Georgia font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/georgi32.exe"
+sha256 = "2c2c7dcda6606ea5cf08918fb7cd3f3359e9e84338dc690013f20cd42e930301"
+file_name = "georgi32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-trebuc"
+name = "Font: Trebuchet MS"
+category = "Runtimes"
+component = true
+description = "The Trebuchet MS font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/trebuc32.exe"
+sha256 = "5a690d9bb8510be1b8b4fe49f1f2319651fe51bbe54775ddddd8ef0bd07fdac9"
+file_name = "trebuc32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-comic"
+name = "Font: Comic Sans MS"
+category = "Runtimes"
+component = true
+description = "The Comic Sans MS font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/comic32.exe"
+sha256 = "9c6df3feefde26d4e41d4a4fe5db2a89f9123a772594d7f59afd062625cd204e"
+file_name = "comic32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-impact"
+name = "Font: Impact"
+category = "Runtimes"
+component = true
+description = "The Impact font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/impact32.exe"
+sha256 = "6061ef3b7401d9642f5dfdb5f2b376aa14663f6275e60a51207ad4facf2fccfb"
+file_name = "impact32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-webdin"
+name = "Font: Webdings"
+category = "Runtimes"
+component = true
+description = "The Webdings font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/webdin32.exe"
+sha256 = "64595b5abc1080fba8610c5c34fab5863408e806aafe84653ca8575bed17d75a"
+file_name = "webdin32.exe"
+args = ["/Q"]
+
+[[recipes]]
+id = "corefont-andale"
+name = "Font: Andale Mono"
+category = "Runtimes"
+component = true
+description = "The Andale Mono font from the core fonts package."
+[recipes.installer]
+url = "https://downloads.sourceforge.net/corefonts/andale32.exe"
+sha256 = "0524fe42951adc3a7eb870e32f0920313c71f170c859b5f770d82b4ee111e970"
+file_name = "andale32.exe"
+args = ["/Q"]

@@ -1,0 +1,12 @@
+#!/bin/bash
+# Fake wine for tests: records calls; "installs" a game when given an installer.
+echo "wine64 $* | PREFIX=$WINEPREFIX OVERRIDES=$WINEDLLOVERRIDES AVX=$ROSETTA_ADVERTISE_AVX HUD=$MTL_HUD_ENABLED PWD=$PWD" >> "$GAMEPORT_HOME/calls.log"
+case "$1" in
+  wineboot) mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/windows/syswow64" "$WINEPREFIX/drive_c/Program Files" ;;
+  *.exe|*.EXE)
+    if [ -n "$FAKE_INSTALL_FROM" ]; then
+      d="$WINEPREFIX/drive_c/Program Files (x86)/Fake Studio/Alien Shooter"
+      mkdir -p "$d"; cp "$FAKE_INSTALL_FROM" "$d/AlienShooter.exe"; cp "$FAKE_INSTALL_FROM" "$d/unins000.exe"
+    fi ;;
+esac
+exit 0

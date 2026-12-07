@@ -144,6 +144,31 @@ impl WineRuntime {
         format!("{}@{}", self.root.display(), mtime)
     }
 
+    /// Whether this Wine can fake classic display modes (640x480, 800x600,
+    /// 1024x768) instead of switching the real display: the `EmulateModeset`
+    /// option that win32u reads from `HKCU\Software\Wine\X11 Driver`
+    /// (Wine 10 and later). Old 4:3 games quit with "unsupported resolution"
+    /// on Mac screens without it. Detected by looking for the option name in
+    /// win32u's unix library, so Wine is never run.
+    pub fn supports_mode_emulation(&self) -> bool {
+        let lib = self.root.join("lib/wine");
+        let lib = &lib;
+        ["x86_64-unix", "aarch64-unix", "i386-unix", "."]
+            .iter()
+            .flat_map(|d| {
+                ["win32u.so", "win32u.dll.so"]
+                    .iter()
+                    .map(move |f| lib.join(d).join(f))
+            })
+            .filter(|p| p.is_file())
+            .any(|p| {
+                fs::read(&p).is_ok_and(|data| {
+                    data.windows(MODE_EMULATION_OPTION.len())
+                        .any(|w| w == MODE_EMULATION_OPTION)
+                })
+            })
+    }
+
     /// `wine --version`, if it can be run.
     pub fn version(&self) -> Option<String> {
         let out = std::process::Command::new(&self.wine)
@@ -155,6 +180,9 @@ impl WineRuntime {
     }
 }
 
+/// Registry value Wine 10+ reads to emulate display mode changes.
+pub const MODE_EMULATION_OPTION: &[u8] = b"EmulateModeset";
+
 fn runtime_root_candidates(path: &Path) -> Vec<PathBuf> {
     vec![
         path.to_path_buf(),
@@ -164,8 +192,12 @@ fn runtime_root_candidates(path: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Well-known install locations checked when nothing is registered.
-pub fn well_known_runtimes() -> Vec<(&'static str, PathBuf)> {
+/// Well-known install locations checked when nothing is registered:
+/// Gcenx's app bundles in `/Applications` or `~/Applications`, plus Wine
+/// builds that GamePort downloaded into
+/// `~/Library/Application Support/GamePort/runtimes/<name>/<Wine *.app>`
+/// (named after their folder, e.g. `wine-devel-11.23`).
+pub fn well_known_runtimes() -> Vec<(String, PathBuf)> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -176,10 +208,52 @@ pub fn well_known_runtimes() -> Vec<(&'static str, PathBuf)> {
         ("wine-devel", "Wine Devel.app"),
         ("wine-staging", "Wine Staging.app"),
     ] {
-        out.push((name, PathBuf::from("/Applications").join(app)));
-        out.push((name, home.join("Applications").join(app)));
+        out.push((name.to_string(), PathBuf::from("/Applications").join(app)));
+        out.push((name.to_string(), home.join("Applications").join(app)));
     }
+    out.extend(gameport_runtimes(
+        &home.join("Library/Application Support/GamePort/runtimes"),
+    ));
     out
+}
+
+/// `<dir>/<name>/<something>.app` entries, newest-looking names first so
+/// `wine-devel-11.23` is preferred over `wine-devel-10.0`.
+fn gameport_runtimes(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if validate_simple_name(&name).is_err() {
+                return None;
+            }
+            let app = fs::read_dir(e.path())
+                .ok()?
+                .flatten()
+                .map(|a| a.path())
+                .find(|a| a.extension().is_some_and(|x| x == "app"))
+                .unwrap_or_else(|| e.path());
+            Some((name, app))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        version_key(&b.0)
+            .cmp(&version_key(&a.0))
+            .then(a.0.cmp(&b.0))
+    });
+    found
+}
+
+/// Numbers in a name, for ordering `wine-devel-11.23` above `wine-devel-9.0`.
+fn version_key(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect()
 }
 
 /// A graphics add-on directory (DXVK or DXMT release layout).
@@ -205,7 +279,80 @@ impl Component {
             .map(|d| self.root.join(d))
             .find(|p| p.is_dir())
     }
+
+    pub fn manifest_path(&self) -> PathBuf {
+        self.root.join(COMPONENT_MANIFEST)
+    }
+
+    /// Every DLL and dylib in the component, relative to its root.
+    fn payload(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(d) = dirs.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    dirs.push(p);
+                } else if e.file_name() != COMPONENT_MANIFEST
+                    && p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                        matches!(x.to_ascii_lowercase().as_str(), "dll" | "dylib" | "json")
+                    })
+                {
+                    if let Ok(rel) = p.strip_prefix(&self.root) {
+                        out.push(rel.to_path_buf());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Records the SHA-256 of every DLL (CrossOver keeps
+    /// `%builtin_dxvk_hashes` per template for the same purpose).
+    pub fn write_manifest(&self) -> Result<usize> {
+        let mut map = std::collections::BTreeMap::new();
+        for rel in self.payload() {
+            let h = crate::install::sha256_file(&self.root.join(&rel))?;
+            map.insert(rel.to_string_lossy().into_owned(), h);
+        }
+        let n = map.len();
+        let p = self.manifest_path();
+        fs::write(&p, serde_json::to_string_pretty(&map).expect("serializes")).at(&p)?;
+        Ok(n)
+    }
+
+    /// Compares the DLLs with the manifest: `None` when there is no
+    /// manifest, else the files that changed, disappeared or appeared.
+    pub fn verify_manifest(&self) -> Result<Option<Vec<String>>> {
+        let p = self.manifest_path();
+        let Ok(text) = fs::read_to_string(&p) else {
+            return Ok(None);
+        };
+        let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&text)
+            .map_err(|e| Error::Unsupported(format!("{}: {e}", p.display())))?;
+        let mut problems = Vec::new();
+        for (rel, want) in &map {
+            let f = self.root.join(rel);
+            if !f.is_file() {
+                problems.push(format!("{rel}: missing"));
+            } else if crate::install::sha256_file(&f)? != *want {
+                problems.push(format!("{rel}: changed"));
+            }
+        }
+        for rel in self.payload() {
+            let rel = rel.to_string_lossy().into_owned();
+            if !map.contains_key(&rel) {
+                problems.push(format!("{rel}: not in manifest"));
+            }
+        }
+        Ok(Some(problems))
+    }
 }
+
+/// Per-component file of DLL hashes.
+pub const COMPONENT_MANIFEST: &str = ".crossreverse-manifest.json";
 
 /// Registered + discovered runtimes and components.
 #[derive(Debug, Clone)]
@@ -250,12 +397,12 @@ impl RuntimeRegistry {
         }
         if self.discover {
             for (name, path) in well_known_runtimes() {
-                if names.iter().any(|n| n == name) {
+                if names.contains(&name) {
                     continue;
                 }
-                if let Ok(mut rt) = WineRuntime::detect(name, &path) {
+                if let Ok(mut rt) = WineRuntime::detect(&name, &path) {
                     rt.discovered = true;
-                    names.push(name.to_string());
+                    names.push(name);
                     out.push(Ok(rt));
                 }
             }
@@ -283,6 +430,15 @@ impl RuntimeRegistry {
             .into_iter()
             .find_map(|r| r.ok())
             .ok_or(Error::NoRuntime)
+    }
+
+    /// The first usable runtime that can emulate classic display modes
+    /// (see [`WineRuntime::supports_mode_emulation`]).
+    pub fn mode_emulation_runtime(&self) -> Option<WineRuntime> {
+        self.list()
+            .into_iter()
+            .flatten()
+            .find(|rt| rt.supports_mode_emulation())
     }
 
     pub fn add(&mut self, name: &str, path: &Path) -> Result<WineRuntime> {
@@ -326,7 +482,14 @@ impl RuntimeRegistry {
             name: name.to_string(),
             root: path.to_path_buf(),
         };
-        if c.dir64().is_none() && c.dir32().is_none() {
+        if name == "moltenvk" {
+            if crate::graphics::moltenvk_icd(&c).is_none() {
+                return Err(Error::Unsupported(format!(
+                    "'{}' has no MoltenVK_icd.json",
+                    path.display()
+                )));
+            }
+        } else if c.dir64().is_none() && c.dir32().is_none() {
             return Err(Error::Unsupported(format!(
                 "'{}' has no x86_64-windows/x64 or i386-windows/x32 directory",
                 path.display()
@@ -337,6 +500,10 @@ impl RuntimeRegistry {
             "Path",
             &path.to_string_lossy(),
         );
+        // Best effort: the folder may be read-only.
+        if c.verify_manifest().ok().flatten().is_none() {
+            let _ = c.write_manifest();
+        }
         Ok(c)
     }
 
@@ -447,6 +614,59 @@ mod tests {
         fake_runtime(&co, &["wine", "wineserver"], &[], &[]);
         let err = WineRuntime::detect("co", &co).unwrap_err().to_string();
         assert!(err.contains("CrossOver"), "{err}");
+    }
+
+    #[test]
+    fn detects_mode_emulation_from_win32u() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        fake_runtime(&old, &["wine64", "wineserver"], &["win32u.dll.so"], &[]);
+        assert!(!WineRuntime::detect("old", &old)
+            .unwrap()
+            .supports_mode_emulation());
+        let new = t.path().join("new");
+        fake_runtime(&new, &["wine", "wineserver"], &[], &[]);
+        fs::write(
+            new.join("lib/wine/x86_64-unix/win32u.so"),
+            b"\0Software\\Wine\\X11 Driver\0EmulateModeset\0",
+        )
+        .unwrap();
+        assert!(WineRuntime::detect("new", &new)
+            .unwrap()
+            .supports_mode_emulation());
+
+        let mut reg = RuntimeRegistry::load(t.path()).unwrap();
+        reg.set_discovery(false);
+        assert!(reg.mode_emulation_runtime().is_none());
+        reg.add("old", &old).unwrap();
+        reg.add("new", &new).unwrap();
+        assert_eq!(reg.mode_emulation_runtime().unwrap().name, "new");
+    }
+
+    #[test]
+    fn finds_gameport_runtimes_newest_first() {
+        let t = tempfile::tempdir().unwrap();
+        for v in ["wine-devel-9.0", "wine-devel-11.23", "wine-devel-10.5"] {
+            let app = t.path().join(v).join("Wine Devel.app");
+            fake_runtime(
+                &app.join("Contents/Resources/wine"),
+                &["wine", "wineserver"],
+                &[],
+                &[],
+            );
+        }
+        fs::write(t.path().join("stray-file"), b"").unwrap();
+        let found = gameport_runtimes(t.path());
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["wine-devel-11.23", "wine-devel-10.5", "wine-devel-9.0"]
+        );
+        let rt = WineRuntime::detect(&found[0].0, &found[0].1).unwrap();
+        assert!(rt
+            .root
+            .ends_with("wine-devel-11.23/Wine Devel.app/Contents/Resources/wine"));
+        assert!(gameport_runtimes(&t.path().join("missing")).is_empty());
     }
 
     #[test]

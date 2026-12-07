@@ -96,13 +96,38 @@ crossreverse run --bottle "My App" "C:\\Program Files\\App\\app.exe"
 Other commands (see `crossreverse --help`):
 
 * Bottles: `bottle list | create | info | rename | copy | archive | restore | delete --yes | default`
-* Settings: `bottle set NAME graphics auto|wined3d|dxvk|dxmt|d3dmetal`, `bottle set NAME sync msync|esync|none`, `bottle env-var`, `bottle dll`
+* Settings: `bottle set NAME graphics auto|wined3d|dxvk|dxmt|d3dmetal`, `bottle set NAME sync msync|esync|none`, `bottle set NAME emulate-modes on|off|auto`, `bottle env-var`, `bottle dll`
 * Launchers: `bottle sync`, `bottle menus`, `bottle launcher NAME EXE`
 * Recipes: `recipes list | search | show`, `install ID|FILE.toml`
 * Compat rules: `compat list | check` (your rules go in `compat.d/*.toml`)
 * Runtimes: `runtime list | add | install | uninstall | default`, `component add | install` (DXVK/DXMT)
 * Running: `start DOC`, `shell`, `quit [--wait]`, `env`, `run --dry-run`
 * Other: `doctor`, `update check | download | feed URL`
+
+## Old games and "unsupported resolution"
+
+Old 4:3 games (DirectX 9, 8 or DirectDraw) ask for display modes such as
+640×480 that Mac screens don't offer, and quit with an "unsupported
+resolution" error. Wine 10 and later can fake those modes (`EmulateModeset`
+in `HKCU\Software\Wine\X11 Driver`). The Game Porting Toolkit's Wine 7.7
+can't.
+
+* CrossReverse finds Wine builds that GamePort downloaded into
+  `~/Library/Application Support/GamePort/runtimes/` (for example
+  `wine-devel-11.23`), as well as `Wine Devel.app`, `Wine Stable.app` and
+  `Wine Staging.app` in `/Applications`. `runtime list` marks the ones that can
+  fake modes with `classic-modes`.
+* `bottle set NAME emulate-modes auto` is the default. When a program that
+  imports only DirectX 9, 8 or DirectDraw is launched on a runtime that
+  supports emulation, it is turned on. On a runtime that doesn't, the launch
+  prints a warning with the fix.
+* `bottle set NAME emulate-modes on` turns it on. If the bottle's runtime is
+  too old, this also moves the bottle to a Wine 10+ runtime, and the prefix is
+  upgraded on its next launch. Moving a bottle back to an older Wine afterwards
+  isn't supported, so keep DirectX 11/12 games, which need D3DMetal, in a
+  separate GPTK bottle.
+
+The app's bottle page has the same setting, labelled "Classic resolutions".
 
 ## Data folder
 
@@ -134,9 +159,11 @@ scripts/smoke-gptk.sh
 `cargo test` runs the unit tests plus end-to-end CLI tests against a fake
 Wine. The smoke script creates a real bottle with the Game Porting Toolkit
 Wine in a temporary data folder. For the GUI, `CROSSREVERSE_GUI_SCREENSHOT=out.png`
-saves one frame and quits. `CROSSREVERSE_GUI_VIEW`, `CROSSREVERSE_GUI_RECIPE`
-and `CROSSREVERSE_GUI_CREATE` preselect a view or recipe, or create a bottle,
-for that shot.
+saves one frame and quits. `CROSSREVERSE_GUI_VIEW` (`install`, `runtimes`,
+`settings`, `tools`, `bottle-settings`) and `CROSSREVERSE_GUI_RECIPE` preselect a
+view or recipe, `CROSSREVERSE_GUI_DIALOG=1` opens the New Bottle dialog,
+`CROSSREVERSE_GUI_CREATE` creates a bottle, and `CROSSREVERSE_GUI_THEME=light|dark`
+overrides the system appearance, for that shot.
 
 ## Licences
 

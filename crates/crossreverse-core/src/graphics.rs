@@ -29,14 +29,18 @@ pub enum GraphicsBackend {
     Dxmt,
     /// Apple D3DMetal (D3D11/12 → Metal), from the user's own GPTK install.
     D3DMetal,
+    /// wined3d with its Vulkan renderer on MoltenVK (D3D1-11 → Vulkan →
+    /// Metal) without DXVK; CrossOver's "MoltenVK Vulkan backend".
+    MoltenVk,
 }
 
 impl GraphicsBackend {
-    pub const ALL: [GraphicsBackend; 4] = [
+    pub const ALL: [GraphicsBackend; 5] = [
         GraphicsBackend::Wined3d,
         GraphicsBackend::Dxvk,
         GraphicsBackend::Dxmt,
         GraphicsBackend::D3DMetal,
+        GraphicsBackend::MoltenVk,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -45,7 +49,23 @@ impl GraphicsBackend {
             GraphicsBackend::Dxvk => "dxvk",
             GraphicsBackend::Dxmt => "dxmt",
             GraphicsBackend::D3DMetal => "d3dmetal",
+            GraphicsBackend::MoltenVk => "moltenvk",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphicsBackend::Wined3d => "OpenGL (wined3d)",
+            GraphicsBackend::Dxvk => "DXVK (Vulkan)",
+            GraphicsBackend::Dxmt => "DXMT (Metal)",
+            GraphicsBackend::D3DMetal => "D3DMetal (Metal)",
+            GraphicsBackend::MoltenVk => "MoltenVK (wined3d Vulkan)",
+        }
+    }
+
+    /// Supports DLSS through MetalFX.
+    pub fn supports_dlss(self) -> bool {
+        matches!(self, GraphicsBackend::D3DMetal | GraphicsBackend::Dxmt)
     }
 }
 
@@ -63,6 +83,7 @@ impl FromStr for GraphicsBackend {
             "dxvk" | "vulkan" => Ok(GraphicsBackend::Dxvk),
             "dxmt" => Ok(GraphicsBackend::Dxmt),
             "d3dmetal" | "gptk" => Ok(GraphicsBackend::D3DMetal),
+            "moltenvk" | "mtlvk" | "wined3d-vulkan" => Ok(GraphicsBackend::MoltenVk),
             other => Err(Error::UnknownBackend(other.to_string())),
         }
     }
@@ -82,6 +103,8 @@ pub struct BackendPlan {
     /// `(dll stem, mode)` pairs for `WINEDLLOVERRIDES`, e.g. `("d3d11", "n,b")`.
     pub overrides: Vec<(String, String)>,
     pub links: Vec<DllLink>,
+    /// Environment the backend needs (e.g. `WINE_D3D_CONFIG`).
+    pub env: Vec<(String, String)>,
 }
 
 /// The backend a runtime uses when the bottle does not ask for one.
@@ -141,6 +164,7 @@ pub fn resolve(
                     .map(|d| (d.to_string(), "b".to_string()))
                     .collect(),
                 links: Vec::new(),
+                env: Vec::new(),
             })
         }
         GraphicsBackend::Wined3d => {
@@ -157,6 +181,7 @@ pub fn resolve(
                     .map(|d| (d.to_string(), "b".to_string()))
                     .collect(),
                 links: Vec::new(),
+                env: Vec::new(),
             })
         }
         GraphicsBackend::Dxvk | GraphicsBackend::Dxmt => {
@@ -216,8 +241,84 @@ pub fn resolve(
                 backend,
                 overrides: stems.into_iter().map(|s| (s, "n,b".to_string())).collect(),
                 links,
+                env: Vec::new(),
             })
         }
+        GraphicsBackend::MoltenVk => {
+            if !rt.has_wined3d || !rt.has_vulkan {
+                return Err(unavailable(format!(
+                    "runtime '{}' needs both wined3d and winevulkan",
+                    rt.name
+                )));
+            }
+            Ok(BackendPlan {
+                backend,
+                overrides: WINED3D_DLLS
+                    .iter()
+                    .map(|d| (d.to_string(), "b".to_string()))
+                    .collect(),
+                links: Vec::new(),
+                env: vec![("WINE_D3D_CONFIG".into(), "renderer=vulkan".into())],
+            })
+        }
+    }
+}
+
+/// `MoltenVK_icd.json` inside a registered `moltenvk` component (a newer
+/// MoltenVK than the runtime bundles), searched up to three levels deep.
+pub fn moltenvk_icd(comp: &Component) -> Option<PathBuf> {
+    fn walk(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
+        let p = dir.join("MoltenVK_icd.json");
+        if p.is_file() {
+            return Some(p);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        subdirs.into_iter().find_map(|d| walk(&d, depth - 1))
+    }
+    walk(&comp.root, 3)
+}
+
+/// "Automatically use the best graphics backend": picks from the program's
+/// DirectX imports and what is installed. D3D12 → D3DMetal; D3D10/11 →
+/// D3DMetal, else DXMT, else DXVK; D3D9 and older → DXVK when available
+/// (wined3d otherwise); anything else → `None` (runtime default).
+pub fn best_backend(
+    info: &crate::pe::PeInfo,
+    rt: &WineRuntime,
+    has_component: impl Fn(&str) -> bool,
+) -> Option<GraphicsBackend> {
+    let dxvk = rt.has_vulkan && has_component("dxvk");
+    let dxmt = rt.has_winemetal && has_component("dxmt");
+    if info.imports_any(&["d3d12.dll", "d3d12core.dll"]) {
+        rt.has_d3dmetal.then_some(GraphicsBackend::D3DMetal)
+    } else if crate::pe::is_old_directx(info) {
+        if dxvk && info.imports_any(&["d3d9.dll"]) {
+            Some(GraphicsBackend::Dxvk)
+        } else if rt.has_wined3d {
+            Some(GraphicsBackend::Wined3d)
+        } else {
+            None
+        }
+    } else if info.imports_any(&["d3d11.dll", "dxgi.dll", "d3d10.dll", "d3d10_1.dll"]) {
+        if rt.has_d3dmetal {
+            Some(GraphicsBackend::D3DMetal)
+        } else if dxmt {
+            Some(GraphicsBackend::Dxmt)
+        } else if dxvk {
+            Some(GraphicsBackend::Dxvk)
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

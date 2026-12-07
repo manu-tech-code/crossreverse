@@ -30,7 +30,7 @@ pub enum Error {
     #[error("unknown template '{0}'; see `crossreverse bottle templates`")]
     UnknownTemplate(String),
 
-    #[error("unknown graphics backend '{0}' (expected wined3d, dxvk, dxmt or d3dmetal)")]
+    #[error("unknown graphics backend '{0}' (expected wined3d, dxvk, dxmt, d3dmetal or moltenvk)")]
     UnknownBackend(String),
 
     #[error("graphics backend '{backend}' is unusable: {reason}")]
