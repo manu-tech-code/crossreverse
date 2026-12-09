@@ -747,6 +747,10 @@ pub fn sync(bottle: &Bottle, launchers_dir: &Path, cli: &Path) -> Result<SyncRep
                 && launcher_bottle_id(&rec.app).as_deref() == Some(bottle_id.as_str())
             {
                 let _ = fs::remove_dir_all(&rec.app);
+                // After a rename the old bottle's folder is left empty.
+                if let Some(old) = rec.app.parent() {
+                    let _ = fs::remove_dir(old); // only succeeds when empty
+                }
             }
         }
         let png = icons.join(format!("{}.png", e.id));
