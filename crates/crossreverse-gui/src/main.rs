@@ -113,6 +113,15 @@ struct RunForm {
     debug: String,
 }
 
+/// "Add Program": a shortcut for a program that has none (a game copied
+/// into the bottle or kept anywhere on the Mac).
+struct AddProgramForm {
+    bottle: String,
+    exe: String,
+    name: String,
+    args: String,
+}
+
 /// The log viewer window.
 struct LogView {
     path: PathBuf,
@@ -149,6 +158,7 @@ struct App {
     activity_open: bool,
     new_bottle: Option<NewBottleForm>,
     run_form: Option<RunForm>,
+    add_program: Option<AddProgramForm>,
     confirm_delete: Option<String>,
     rename: Option<(String, String)>,
     copy: Option<(String, String)>,
@@ -232,6 +242,7 @@ impl App {
             activity_open: false,
             new_bottle: None,
             run_form: None,
+            add_program: None,
             confirm_delete: None,
             rename: None,
             copy: None,
@@ -370,6 +381,33 @@ impl App {
         }
     }
 
+    /// Picks a Windows program and opens the Add Program sheet for it.
+    fn pick_program(&mut self, bottle: &str) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Choose the program to add")
+            .add_filter("Windows programs", &["exe", "bat"]);
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let games = home.join("Games");
+            dialog = dialog.set_directory(if games.is_dir() { games } else { home });
+        }
+        if let Some(f) = dialog.pick_file() {
+            self.add_program = Some(AddProgramForm {
+                bottle: bottle.to_string(),
+                name: desktop::suggest_program_name(&f),
+                exe: f.to_string_lossy().into_owned(),
+                args: String::new(),
+            });
+        }
+    }
+
+    /// Rescans a bottle's shortcuts now (so the Programs list is current at
+    /// once) and refreshes its launchers and icons in the background.
+    fn rescan_programs(&mut self, b: &Bottle) {
+        let _ = desktop::save_menus(b, &desktop::scan(b));
+        self.menus.remove(&b.name);
+        self.sync_launchers(&b.name);
+    }
+
     /// Reloads settings, runtimes and bottles from disk.
     fn refresh(&mut self) {
         if let Ok(c) = Ctx::load() {
@@ -381,6 +419,8 @@ impl App {
         self.bottles = self.ctx.store.list().unwrap_or_default();
         self.default_bottle = self.ctx.store.default_name().ok().flatten();
         self.menus.clear();
+        // Icons made since (by a launcher sync) should show up.
+        self.icons.retain(|_, t| t.is_some());
         if self
             .selected
             .as_ref()
@@ -963,6 +1003,12 @@ impl App {
         let p = Palette::of(ui);
         icon_menu(ui, icon::DOTS_THREE, tr("More actions"), |ui| {
             if ui
+                .button(format!("{}  {}", icon::PLUS, tr("Add Program…")))
+                .clicked()
+            {
+                self.pick_program(&b.name);
+            }
+            if ui
                 .button(format!(
                     "{}  {}",
                     icon::ARROWS_CLOCKWISE,
@@ -1196,11 +1242,17 @@ impl App {
                     ui.label(theme::strong(tr("No programs yet")).size(15.0));
                     theme::muted(
                         ui,
-                        "Install software into this bottle, or run a program directly.",
+                        "Add a game or program you already have, install software, or run a program directly.",
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 290.0).max(0.0) / 2.0);
+                        ui.add_space((ui.available_width() - 440.0).max(0.0) / 2.0);
+                        if theme::secondary(ui, icon::PLUS, tr("Add Program…"))
+                            .on_hover_text("A game or program that is already on this Mac or in the bottle")
+                            .clicked()
+                        {
+                            self.pick_program(&b.name);
+                        }
                         if theme::secondary(ui, icon::DOWNLOAD_SIMPLE, "Install Software").clicked()
                         {
                             self.install.new_bottle = false;
@@ -1216,10 +1268,20 @@ impl App {
             });
             return;
         }
-        theme::overline(
-            ui,
-            &format!("{} program{}", entries.len(), plural(entries.len())),
-        );
+        ui.horizontal(|ui| {
+            theme::overline(
+                ui,
+                &format!("{} program{}", entries.len(), plural(entries.len())),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(icon::PLUS), tr("Add Program…"))
+                    .on_hover_text("A game or program that is already on this Mac or in the bottle")
+                    .clicked()
+                {
+                    self.pick_program(&b.name);
+                }
+            });
+        });
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(12.0);
@@ -1247,6 +1309,48 @@ impl App {
                         );
                     }
                 });
+                let mut remove = false;
+                resp.context_menu(|ui| {
+                    if ui.button(format!("{}  {}", icon::PLAY, tr("Open"))).clicked() {
+                        self.launch(
+                            &b.name,
+                            RunMode::Start {
+                                document: e.lnk.to_string_lossy().into_owned(),
+                            },
+                            true,
+                            format!("Open {}", e.name),
+                        );
+                        ui.close();
+                    }
+                    if let Some(t) = e.target_unix.as_ref().filter(|t| t.exists()) {
+                        if ui
+                            .button(format!("{}  {}", icon::FOLDER_OPEN, tr("Show in Finder")))
+                            .clicked()
+                        {
+                            let _ = Command::new("/usr/bin/open").arg("-R").arg(t).spawn();
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .button(format!("{}  {}", icon::MINUS_CIRCLE, tr("Remove from Programs")))
+                        .on_hover_text("Deletes only the shortcut; the program stays where it is")
+                        .clicked()
+                    {
+                        remove = true;
+                        ui.close();
+                    }
+                });
+                if remove {
+                    match std::fs::remove_file(&e.lnk) {
+                        Ok(()) => {
+                            self.status = format!("Removed '{}' from Programs", e.name);
+                            self.rescan_programs(b);
+                        }
+                        Err(err) => self.status = format!("Could not remove '{}': {err}", e.name),
+                    }
+                    continue;
+                }
                 if resp
                     .on_hover_text(e.target.clone().unwrap_or_default())
                     .clicked()
@@ -3163,6 +3267,78 @@ impl App {
                 });
             } else if !(cancel || m.should_close()) {
                 self.new_bottle = Some(form);
+            }
+        }
+
+        if let Some(mut form) = self.add_program.take() {
+            let mut add = false;
+            let mut cancel = false;
+            let m = modal(ctx, "add-program", |ui| {
+                dialog_title(
+                    ui,
+                    icon::PLUS,
+                    tr("Add Program"),
+                    &format!(
+                        "Show a program in “{}” and give it a launcher. Nothing is copied or moved.",
+                        form.bottle
+                    ),
+                );
+                theme::form_row(ui, "Program", None, |ui| {
+                    theme::text_field(ui, &mut form.exe, "/path/to/game.exe", 230.0);
+                    if theme::button(ui, Kind::Secondary, None, "Browse…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("Windows programs", &["exe", "bat"])
+                            .pick_file()
+                        {
+                            form.name = desktop::suggest_program_name(&f);
+                            form.exe = f.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                theme::form_row(ui, tr("Name"), None, |ui| {
+                    theme::text_field(ui, &mut form.name, "", 320.0).request_focus();
+                });
+                theme::form_row(ui, tr("Arguments"), Some("Optional"), |ui| {
+                    theme::text_field(ui, &mut form.args, "", 320.0);
+                });
+                dialog_footer(ui, |ui| {
+                    let ok = Path::new(form.exe.trim()).is_file() && !form.name.trim().is_empty();
+                    add = ui
+                        .add_enabled_ui(ok, |ui| theme::primary(ui, icon::PLUS, "Add"))
+                        .inner
+                        .clicked()
+                        || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    cancel = theme::button(ui, Kind::Secondary, None, "Cancel").clicked();
+                });
+            });
+            if add {
+                let added = self
+                    .bottle(&form.bottle)
+                    .cloned()
+                    .ok_or_else(|| "the bottle is gone".to_string())
+                    .and_then(|b| {
+                        desktop::add_program(
+                            &b,
+                            Path::new(form.exe.trim()),
+                            &form.name,
+                            &form.args,
+                        )
+                        .map(|_| b)
+                        .map_err(|e| e.to_string())
+                    });
+                match added {
+                    Ok(b) => {
+                        self.status = format!("Added '{}' to {}", form.name.trim(), b.name);
+                        self.bottle_tab = BottleTab::Programs;
+                        self.rescan_programs(&b);
+                    }
+                    Err(e) => {
+                        self.status = format!("Could not add the program: {e}");
+                        self.add_program = Some(form);
+                    }
+                }
+            } else if !(cancel || m.should_close()) {
+                self.add_program = Some(form);
             }
         }
 

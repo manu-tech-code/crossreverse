@@ -433,6 +433,19 @@ enum BottleCmd {
         #[arg(long)]
         all: bool,
     },
+    /// Add a program with no shortcut (a game copied in, or anywhere on
+    /// the Mac) to the bottle's Programs and launchers.
+    AddProgram {
+        name: String,
+        /// The program's Unix path.
+        exe: PathBuf,
+        /// Display name (default: guessed from the game's folder).
+        #[arg(long)]
+        title: Option<String>,
+        /// Arguments the program always starts with.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        args: String,
+    },
     /// Make a launcher app for a program that has no shortcut.
     Launcher {
         name: String,
@@ -1209,6 +1222,23 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
         }
         BottleCmd::Sync { name } => {
             let b = ctx.store.open(name.as_deref())?;
+            print_sync(&desktop::sync(
+                &b,
+                &ctx.settings.launchers_dir(),
+                &cli_executable(),
+            )?);
+        }
+        BottleCmd::AddProgram {
+            name,
+            exe,
+            title,
+            args,
+        } => {
+            let b = ctx.store.open(Some(&name))?;
+            let exe = std::path::absolute(&exe).unwrap_or(exe);
+            let title = title.unwrap_or_else(|| desktop::suggest_program_name(&exe));
+            let lnk = desktop::add_program(&b, &exe, &title, &args)?;
+            println!("added '{title}' ({})", lnk.display());
             print_sync(&desktop::sync(
                 &b,
                 &ctx.settings.launchers_dir(),

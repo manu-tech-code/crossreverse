@@ -301,6 +301,77 @@ pub fn load_menus(bottle: &Bottle) -> Vec<MenuEntry> {
         .unwrap_or_default()
 }
 
+/// The Windows path a bottle sees for a Unix file: `C:\…` inside its
+/// drive_c, `Z:\…` (the whole Mac) anywhere else.
+pub fn unix_to_windows(bottle: &Bottle, p: &Path) -> String {
+    let real = |x: &Path| fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    let (file, drive_c) = (real(p), real(&bottle.drive_c()));
+    match file.strip_prefix(&drive_c) {
+        Ok(rel) => format!("C:\\{}", rel.to_string_lossy().replace('/', "\\")),
+        Err(_) => format!("Z:{}", file.to_string_lossy().replace('/', "\\")),
+    }
+}
+
+/// A readable name for a program: the game's folder for Unreal builds
+/// (`Black Myth Wukong/b1/Binaries/Win64/b1-Win64-Shipping.exe`), else the
+/// file name without `_`/`-Win64-Shipping` noise.
+pub fn suggest_program_name(exe: &Path) -> String {
+    let parts: Vec<String> = exe
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    if let Some(i) = parts.iter().rposition(|c| c.eq_ignore_ascii_case("Binaries")) {
+        // <Game>/<Project>/Binaries/Win64/x.exe: prefer <Game> when the
+        // project folder is a short code name.
+        if i >= 2 {
+            let project = &parts[i - 1];
+            let game = &parts[i - 2];
+            return if project.len() <= 3 || project.eq_ignore_ascii_case("Engine") {
+                game.clone()
+            } else {
+                project.replace('_', " ")
+            };
+        }
+    }
+    let stem = exe
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let stem = stem
+        .trim_end_matches("-Win64-Shipping")
+        .trim_end_matches("-Shipping")
+        .replace('_', " ");
+    let mut c = stem.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => stem,
+    }
+}
+
+/// Adds a Start Menu shortcut for `exe` (a Unix path, inside the bottle or
+/// anywhere on the Mac). Games that are copied in rather than installed
+/// have no shortcut, and the Programs list and launchers come from
+/// shortcuts. Returns the shortcut's path; an existing one is replaced.
+pub fn add_program(bottle: &Bottle, exe: &Path, name: &str, args: &str) -> Result<PathBuf> {
+    if !exe.is_file() {
+        return Err(Error::Unsupported(format!("{} is not a file", exe.display())));
+    }
+    if name.trim().is_empty() {
+        return Err(Error::Unsupported("the program needs a name".into()));
+    }
+    let name = sanitize_file_name(name.trim());
+    let target = unix_to_windows(bottle, exe);
+    let workdir = target.rsplit_once('\\').map(|(d, _)| d).unwrap_or("");
+    let programs = bottle
+        .drive_c()
+        .join("ProgramData/Microsoft/Windows/Start Menu/Programs");
+    fs::create_dir_all(&programs).at(&programs)?;
+    let lnk_path = programs.join(format!("{name}.lnk"));
+    fs::write(&lnk_path, lnk::write(&target, args.trim(), workdir, &name)).at(&lnk_path)?;
+    Ok(lnk_path)
+}
+
 /// Writes the best icon from `source` (an exe/dll or .ico) as a PNG.
 pub fn extract_icon_png(source: &Path, out_png: &Path) -> Result<bool> {
     let data = fs::read(source).at(source)?;
@@ -849,6 +920,48 @@ mod tests {
         assert!(!app.lnk.components().any(|c| c.as_os_str() == "Desktop"));
         save_menus(&b, &entries).unwrap();
         assert_eq!(load_menus(&b), entries);
+    }
+
+    #[test]
+    fn added_programs_show_up_as_shortcuts() {
+        let t = tempfile::tempdir().unwrap();
+        let b = bottle(t.path());
+        // A game copied into drive_c and one elsewhere on the Mac.
+        let inside = b.drive_c().join("Games/Big Game/bg/Binaries/Win64");
+        fs::create_dir_all(&inside).unwrap();
+        let game = inside.join("bg-Win64-Shipping.exe");
+        fs::write(&game, crate::pe::tests::synthetic_pe()).unwrap();
+        let outside_dir = t.path().join("elsewhere/Sekiro");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let other = outside_dir.join("sekiro.exe");
+        fs::write(&other, crate::pe::tests::synthetic_pe()).unwrap();
+
+        assert_eq!(suggest_program_name(&game), "Big Game");
+        assert_eq!(suggest_program_name(&other), "Sekiro");
+        assert_eq!(
+            suggest_program_name(Path::new("/g/JUMP FORCE/JUMP_FORCE.exe")),
+            "JUMP FORCE"
+        );
+
+        add_program(&b, &game, "Big Game", "-dx12").unwrap();
+        add_program(&b, &other, "Sekiro", "").unwrap();
+        assert!(add_program(&b, &other, "  ", "").is_err());
+        assert!(add_program(&b, &outside_dir.join("nope.exe"), "x", "").is_err());
+
+        let entries = scan(&b);
+        let big = entries.iter().find(|e| e.name == "Big Game").unwrap();
+        assert!(!big.hidden);
+        assert_eq!(
+            big.target.as_deref(),
+            Some("C:\\Games\\Big Game\\bg\\Binaries\\Win64\\bg-Win64-Shipping.exe")
+        );
+        assert_eq!(big.arguments.as_deref(), Some("-dx12"));
+        assert_eq!(
+            fs::canonicalize(big.target_unix.as_ref().unwrap()).unwrap(),
+            fs::canonicalize(&game).unwrap()
+        );
+        let sek = entries.iter().find(|e| e.name == "Sekiro").unwrap();
+        assert!(sek.target.as_deref().unwrap().starts_with("Z:\\"), "{sek:?}");
     }
 
     #[test]
