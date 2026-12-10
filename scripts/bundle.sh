@@ -13,7 +13,9 @@
 #   WINE_APP=none                        build without a Wine (smaller, dev only)
 #
 # Bundled graphics layers (unpacked release folders):
-#   DXVK_DIR=/path/to/dxvk-3.2.1   (has x64/ and x32/; zlib)
+#   DXVK_DIR=/path/to/dxvk-macOS-async-v1.10.3-20230507   (has x64/ and x32/; zlib).
+#     Use the macOS build (github.com/Gcenx/DXVK-macOS): upstream DXVK 2.x and 3.x
+#     need geometryShader, which MoltenVK lacks, so they do not start on a Mac.
 #   DXMT_DIR=/path/to/v0.81        (has x86_64-windows/, x86_64-unix/ ...; LGPL-2.1+)
 # DXMT's winemetal.so/.dll are also copied into the embedded Wine, which it needs.
 # Apple's Game Porting Toolkit / D3DMetal is not redistributable and is never embedded.

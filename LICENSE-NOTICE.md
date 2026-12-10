@@ -7,7 +7,7 @@ own licence:
 | Component | Licence | Where |
 |---|---|---|
 | Wine (Gcenx macOS build) and the libraries it bundles (MoltenVK, SDL2, GStreamer, GnuTLS, ICU and others) | LGPL-2.1+ and other licences, see each library | `Contents/Resources/runtimes/` |
-| DXVK | zlib | `Contents/Resources/components/dxvk`, text in `Contents/Resources/licenses/DXVK-LICENSE.txt` |
+| DXVK (macOS build, v1.10.3, by Gcenx) | zlib | `Contents/Resources/components/dxvk`, text in `Contents/Resources/licenses/DXVK-LICENSE.txt` |
 | DXMT | LGPL-2.1+ | `Contents/Resources/components/dxmt`, text in `Contents/Resources/licenses/DXMT-LICENSE.txt` |
 
 Wine and DXMT are free software: you can replace the copies inside the app with

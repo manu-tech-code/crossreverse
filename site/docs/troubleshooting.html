@@ -23,13 +23,13 @@
 <a href="../docs/index.html" aria-current="page">Docs</a>
 <a href="../agent/index.html">Set up with an agent</a>
 <a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
-<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg">Download</a>
 </nav>
 </header>
 <div class="doc-layout">
 <nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html" aria-current="page">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
 <main id="main" class="article">
-<p class="kicker">Documentation · v0.1.1</p>
+<p class="kicker">Documentation · v0.1.2</p>
 <h1>Troubleshooting</h1>
 <p class="intro">Fixes for the most common problems, and how to collect what's needed to report a bug.</p>
 <h2 id="common">Common problems</h2>
@@ -38,7 +38,7 @@
 <div><h3>Rosetta 2 isn't installed</h3><p>Run <code>softwareupdate --install-rosetta --agree-to-license</code> in Terminal, then reopen the app.</p></div>
 <div><h3>A game quits with "unsupported resolution"</h3><p>Set Classic resolutions to On in the bottle's Settings → Display. See <a href="old-games.html">Old games</a>.</p></div>
 <div><h3>A DirectX 12 game won't start</h3><p>It needs D3DMetal from Apple's Game Porting Toolkit. Install the toolkit, then pick it as the bottle's runtime.</p></div>
-<div><h3>A program runs badly or shows a black screen</h3><p>Try another graphics layer in Settings → Graphics: DXMT, then wined3d. Check the Logs tab for errors.</p></div>
+<div><h3>A program runs badly or shows a black screen</h3><p>Try another graphics layer in Settings → Graphics: DXMT, DXVK, then wined3d. Check the Logs tab for errors.</p></div>
 <div><h3>A game with anti-cheat won't run</h3><p>Games that need kernel-level anti-cheat can't run. That's a limit of the approach, not a setting.</p></div>
 <div><h3>An installer fails or hangs</h3><p>Run it again in a bottle set to an older Windows version, or install the extras it needs (Visual C++, .NET) from the catalog first.</p></div>
 <div><h3>A program is stuck</h3><p>Use the power button in the bottle's header and choose Force Quit.</p></div>

@@ -23,20 +23,20 @@
 <a href="../docs/index.html" aria-current="page">Docs</a>
 <a href="../agent/index.html">Set up with an agent</a>
 <a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
-<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg">Download</a>
 </nav>
 </header>
 <div class="doc-layout">
 <nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html" aria-current="page">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
 <main id="main" class="article">
-<p class="kicker">Documentation · v0.1.1</p>
+<p class="kicker">Documentation · v0.1.2</p>
 <h1>Graphics and runtimes</h1>
 <p class="intro">Pick how DirectX is translated, which Wine runs a bottle, and a few performance settings.</p>
 <h2 id="backends">Graphics layers</h2>
 <p>Choose the layer per bottle under <b>Settings → Graphics</b>. The default, <b>Best backend for each program</b>, looks at which DirectX version a program uses and picks for you.</p>
 <div class="table">
 <div class="tr"><b>wined3d</b><span>Wine's built-in DirectX layer. Works with every runtime.</span></div>
-<div class="tr"><b>DXVK</b><span>DirectX 8 to 11 on Vulkan, through MoltenVK. Bundled, but the current build needs a GPU feature Apple GPUs lack, so it won't start yet. Use DXMT instead.</span></div>
+<div class="tr"><b>DXVK</b><span>DirectX 9 to 11 on Vulkan, through MoltenVK. Bundled (the macOS build of DXVK 1.10.3). Best for DirectX 9 games.</span></div>
 <div class="tr"><b>DXMT</b><span>DirectX 10 and 11 on Metal. Bundled.</span></div>
 <div class="tr"><b>D3DMetal</b><span>DirectX 11 and 12 on Metal. Needs Apple's Game Porting Toolkit, which can't be redistributed. Install it yourself and CrossReverse finds it.</span></div>
 </div>

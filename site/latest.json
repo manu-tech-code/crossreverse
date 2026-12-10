@@ -1,6 +1,6 @@
 {
-  "version": "0.1.1",
-  "url": "https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg",
-  "sha256": "bf2f5eb8574c7c6294998e6dcfe03604ba74c4749b5c5f03becc29191f962766",
-  "notes": "Fixes DirectX 11 games with the DXMT graphics layer, adds in-app updates and clearer system checks."
+  "version": "0.1.2",
+  "url": "https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg",
+  "sha256": "0d481f7e9105bb2f6b64e983f74b74a206b082f9fad0851e68ffaf7e14806175",
+  "notes": "DXVK now works on Apple GPUs, so DirectX 9 games have a graphics layer that runs."
 }

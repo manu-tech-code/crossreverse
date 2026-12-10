@@ -23,22 +23,22 @@
 <a href="../docs/index.html" aria-current="page">Docs</a>
 <a href="../agent/index.html">Set up with an agent</a>
 <a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
-<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg">Download</a>
 </nav>
 </header>
 <div class="doc-layout">
 <nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html" aria-current="page">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
 <main id="main" class="article">
-<p class="kicker">Documentation · v0.1.1</p>
+<p class="kicker">Documentation · v0.1.2</p>
 <h1>Getting started</h1>
 <p class="intro">CrossReverse runs Windows programs on a Mac. It bundles Wine, DXVK and DXMT, so installing the app is all the setup there is.</p>
 <div class="note"><p class="label">REQUIREMENTS</p><ul><li>A Mac with Apple silicon (M1 or later)</li><li>macOS 11 or later</li><li>Rosetta 2, because Wine runs as an Intel program. The app shows the install command if it's missing.</li></ul></div>
 
 <h2 id="install">1. Install the app</h2>
-<p>Download <a href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">CrossReverse-0.1.1.dmg</a>, open it, and drag CrossReverse into Applications.</p>
+<p>Download <a href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg">CrossReverse-0.1.2.dmg</a>, open it, and drag CrossReverse into Applications.</p>
 <div class="note warn"><p class="label">FIRST LAUNCH</p><p>This beta isn't notarized by Apple yet, so macOS blocks it the first time. Right-click CrossReverse and choose <b>Open</b>, then confirm. Or remove the block in Terminal:</p><pre class="code"><span class="p">$</span> xattr -dr com.apple.quarantine /Applications/CrossReverse.app</pre></div>
 <p>Prefer Terminal for everything? The whole install is five commands:</p>
-<pre class="code"><span class="p">$</span> curl -L -o /tmp/CrossReverse.dmg https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg
+<pre class="code"><span class="p">$</span> curl -L -o /tmp/CrossReverse.dmg https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg
 <span class="p">$</span> hdiutil attach /tmp/CrossReverse.dmg -nobrowse
 <span class="p">$</span> cp -R /Volumes/CrossReverse/CrossReverse.app /Applications/
 <span class="p">$</span> hdiutil detach /Volumes/CrossReverse
