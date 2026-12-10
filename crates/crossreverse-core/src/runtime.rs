@@ -201,7 +201,11 @@ pub fn well_known_runtimes() -> Vec<(String, PathBuf)> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    let mut out = Vec::new();
+    // A Wine shipped inside CrossReverse.app comes first, so the app works
+    // with nothing else installed.
+    let mut out = bundled_runtimes_dir()
+        .map(|d| gameport_runtimes(&d))
+        .unwrap_or_default();
     for (name, app) in [
         ("gptk", "Game Porting Toolkit.app"),
         ("wine-stable", "Wine Stable.app"),
@@ -215,6 +219,26 @@ pub fn well_known_runtimes() -> Vec<(String, PathBuf)> {
         &home.join("Library/Application Support/GamePort/runtimes"),
     ));
     out
+}
+
+/// `CrossReverse.app/Contents/Resources/<sub>`, when this binary runs from
+/// inside an app bundle. `env_override` names a variable that replaces it (tests).
+fn bundled_dir(sub: &str, env_override: &str) -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os(env_override) {
+        return Some(PathBuf::from(d));
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = exe.parent()?.parent()?.join("Resources").join(sub);
+    dir.is_dir().then_some(dir)
+}
+
+fn bundled_runtimes_dir() -> Option<PathBuf> {
+    bundled_dir("runtimes", "CROSSREVERSE_BUNDLED_RUNTIMES")
+}
+
+/// DXVK/DXMT/MoltenVK folders shipped inside the app: `<dir>/<name>/`.
+fn bundled_components_dir() -> Option<PathBuf> {
+    bundled_dir("components", "CROSSREVERSE_BUNDLED_COMPONENTS")
 }
 
 /// `<dir>/<name>/<something>.app` entries, newest-looking names first so
@@ -456,24 +480,56 @@ impl RuntimeRegistry {
         self.file.remove_section(&format!("runtime:{name}"))
     }
 
+    /// A registered component, else one shipped inside the app.
     pub fn component(&self, name: &str) -> Result<Component> {
-        let path = self
-            .file
-            .get(&format!("component:{name}"), "Path")
-            .ok_or_else(|| Error::ComponentNotFound(name.to_string()))?;
-        Ok(Component {
+        if let Some(path) = self.file.get(&format!("component:{name}"), "Path") {
+            return Ok(Component {
+                name: name.to_string(),
+                root: PathBuf::from(path),
+            });
+        }
+        self.bundled_component(name)
+            .ok_or_else(|| Error::ComponentNotFound(name.to_string()))
+    }
+
+    fn bundled_component(&self, name: &str) -> Option<Component> {
+        if !self.discover || validate_simple_name(name).is_err() {
+            return None;
+        }
+        let root = bundled_components_dir()?.join(name);
+        root.is_dir().then(|| Component {
             name: name.to_string(),
-            root: PathBuf::from(path),
+            root,
         })
     }
 
+    /// Registered components, then the ones shipped inside the app.
     pub fn components(&self) -> Vec<Component> {
-        self.file
+        let mut out: Vec<Component> = self
+            .file
             .section_names()
             .iter()
             .filter_map(|s| s.strip_prefix("component:").map(|n| n.to_string()))
             .filter_map(|n| self.component(&n).ok())
-            .collect()
+            .collect();
+        if self.discover {
+            if let Some(dir) = bundled_components_dir() {
+                let mut names: Vec<String> = fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                for n in names {
+                    if !out.iter().any(|c| c.name == n) {
+                        out.extend(self.bundled_component(&n));
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn add_component(&mut self, name: &str, path: &Path) -> Result<Component> {
@@ -667,6 +723,25 @@ mod tests {
             .root
             .ends_with("wine-devel-11.23/Wine Devel.app/Contents/Resources/wine"));
         assert!(gameport_runtimes(&t.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn components_shipped_in_the_app_are_found_unless_registered() {
+        let t = tempfile::tempdir().unwrap();
+        let comps = t.path().join("components");
+        for n in ["dxvk", "dxmt"] {
+            fs::create_dir_all(comps.join(n).join("x86_64-windows")).unwrap();
+        }
+        std::env::set_var("CROSSREVERSE_BUNDLED_COMPONENTS", &comps);
+        let reg = RuntimeRegistry::load(t.path()).unwrap();
+        let names: Vec<String> = reg.components().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["dxmt", "dxvk"]);
+        assert!(reg.component("dxvk").unwrap().dir64().is_some());
+        assert!(reg.component("nope").is_err());
+        let mut off = reg.clone();
+        off.set_discovery(false);
+        assert!(off.components().is_empty());
+        std::env::remove_var("CROSSREVERSE_BUNDLED_COMPONENTS");
     }
 
     #[test]

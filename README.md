@@ -54,14 +54,20 @@ cargo build --release
 scripts/bundle.sh
 ```
 
-`bundle.sh` produces `dist/CrossReverse.app`, which contains the GUI and the
-CLI, and a zip. It signs ad hoc unless you set `CODESIGN_IDENTITY`; set
+`bundle.sh` produces `dist/CrossReverse.app`, which contains the GUI, the CLI
+and an embedded Wine with DXVK and DXMT (about 1 GB; the zip is about 470 MB), and a zip.
+`WINE_APP="/path/to/Wine Devel.app"` picks the build to embed; by default it
+uses the newest one it finds. `WINE_APP=none` skips it. `DXVK_DIR` and
+`DXMT_DIR` (unpacked release folders) embed DXVK and DXMT the same way, so
+DirectX 9, 10 and 11 games work without D3DMetal. It signs ad hoc unless you set `CODESIGN_IDENTITY`; set
 `NOTARY_PROFILE` too to notarise. `UNIVERSAL=1` builds arm64 + x86_64.
 
-## You need a Wine runtime
+## Wine runtimes
 
-Wine for macOS is x86_64 and runs under Rosetta 2 on Apple silicon. Any of
-these works:
+The app ships with its own Wine, so it works with nothing else installed
+except Rosetta 2 on Apple silicon (the app shows the one-line install command
+if it's missing). To add more, or for DirectX 11/12 through D3DMetal, any of
+these also works:
 
 * Apple's **Game Porting Toolkit**, found automatically in `/Applications`.
   It brings **D3DMetal** (DirectX 11/12 → Metal). D3DMetal can't be
@@ -168,5 +174,6 @@ overrides the system appearance, for that shot.
 ## Licences
 
 CrossReverse's own code is MIT OR Apache-2.0. It drives Wine (LGPL) and,
-when you add them, DXVK (zlib), MoltenVK (Apache-2.0) and DXMT. It uses
+when you add them, DXVK (zlib), MoltenVK (Apache-2.0) and DXMT (LGPL-2.1+). The app bundle includes
+their licence texts in `Contents/Resources/licenses`. It uses
 Apple's D3DMetal only from your own Game Porting Toolkit install.
