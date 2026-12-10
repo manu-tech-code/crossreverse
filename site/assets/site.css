@@ -122,7 +122,7 @@ a.card:hover{background:var(--ink);color:#fff}a.card:hover p{color:#D8D8D2}
 
 /* docs */
 .doc-layout{display:flex;flex-wrap:wrap;gap:48px;padding:48px 0 0;align-items:flex-start}
-.side{flex:0 0 230px;min-width:0;font-size:15px}
+.side{flex:0 0 230px;min-width:0;font-size:15px;position:sticky;top:24px;max-height:calc(100vh - 48px);overflow-y:auto;scrollbar-width:thin}
 .side h2{margin:0 0 8px;font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.06em;font-weight:500}
 .side div{display:flex;flex-direction:column;gap:2px;margin-bottom:24px}
 .side a{color:var(--ink);text-decoration:none;padding:7px 12px;border-radius:10px}
@@ -159,7 +159,7 @@ a.card:hover{background:var(--ink);color:#fff}a.card:hover p{color:#D8D8D2}
 .faq div:last-child{border-bottom:2px solid var(--ink)}
 .faq h3{margin:0;font-size:20px}
 .faq p{margin:8px 0 0;font-size:16px}
-.toc{flex:0 0 190px;min-width:0;font-size:14px}
+.toc{flex:0 0 190px;min-width:0;font-size:14px;position:sticky;top:24px;max-height:calc(100vh - 48px);overflow-y:auto}
 .toc h2{margin:0 0 10px;font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.06em;font-weight:500}
 .toc div{display:flex;flex-direction:column;gap:8px;border-left:2px solid var(--line);padding-left:14px}
 .toc a{color:var(--muted);text-decoration:none}.toc a:hover{color:var(--accent)}
@@ -209,7 +209,7 @@ a.card:hover{background:var(--ink);color:#fff}a.card:hover p{color:#D8D8D2}
   .tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px}
   .tab{font-size:14px;line-height:1.2;text-align:left;padding:8px 10px 8px 8px;min-width:0;gap:8px}
   .tab .n{flex:0 0 26px}
-  .side{display:flex;flex-direction:row;gap:6px;overflow-x:auto;scrollbar-width:none;padding-bottom:4px;position:relative}
+  .side{display:flex;flex-direction:row;gap:6px;overflow-x:auto;overflow-y:hidden;max-height:none;scrollbar-width:none;padding:8px 0;position:sticky;top:0;z-index:5;background:var(--paper)}
   .side::-webkit-scrollbar{display:none}
   .side h2{display:none}
   .side div{flex-direction:row;gap:6px;margin:0}
