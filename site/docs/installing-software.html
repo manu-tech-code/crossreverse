@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Installing software · CrossReverse docs</title>
+<meta name="description" content="Install from the built-in catalog, or run any Windows installer. CrossReverse puts each program in a bottle.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Installing software · CrossReverse docs">
+<meta property="og:description" content="Install from the built-in catalog, or run any Windows installer. CrossReverse puts each program in a bottle.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html" aria-current="page">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Installing software</h1>
+<p class="intro">Install from the built-in catalog, or run any Windows installer. CrossReverse puts each program in a bottle.</p>
+<h2 id="ways">Three ways to install</h2>
+<ol><li><b>The catalog.</b> Open <b>Install Software</b>, pick Steam, 7-Zip or Notepad++, choose a new or existing bottle, and press <b>Install</b>. Catalog entries can pull in extras such as Visual C++ runtimes.</li><li><b>Your own installer.</b> Press <b>Choose Installer…</b> and pick a <code>.exe</code> or <code>.msi</code>.</li><li><b>Drag and drop.</b> Drop a <code>setup.exe</code> on the window. Installers in your Downloads and Desktop folders are listed under <b>Found on this Mac</b>.</li></ol>
+<div class="shot"><img src="../img/inst-light.webp" width="1180" height="697" alt="The Install Software screen with Steam selected and a new bottle as the destination" loading="lazy"></div>
+
+<h2 id="destination">Choosing a bottle</h2>
+<p>Under <b>Destination</b>, pick <b>New bottle</b> (the default, named after the program) or <b>Existing bottle</b>. Choose an existing one when a program needs another one's files, such as a mod tool for a game.</p>
+<p>Downloads are checked against a SHA-256 hash when the recipe has one. When it doesn't, the page says <i>No pinned checksum</i> and shows the hash after the download finishes.</p>
+
+<h2 id="notes">Read the note on each program</h2>
+<p>Catalog entries carry notes from the people who wrote the recipe. Steam's, for instance, says to sign in and install games from the library, and that games needing kernel anti-cheat won't run. You can rate how a program ran for you: Runs Great, Runs Well, Runs With Problems or Will Not Install.</p>
+
+<h2 id="cli">From Terminal</h2>
+<pre class="code"><span class="c"># a catalog program in its own bottle</span>
+<span class="p">$</span> crossreverse install steam
+
+<span class="c"># your own installer in a new bottle</span>
+<span class="p">$</span> crossreverse install --installer ~/Downloads/Setup.exe --new-bottle &quot;My App&quot;
+
+<span class="c"># find recipes</span>
+<span class="p">$</span> crossreverse recipes search office
+<span class="p">$</span> crossreverse recipes show steam</pre>
+<p>Your own recipes go in <code>~/Library/Application Support/crossreverse/recipes/</code> and can override built-in ones. See <a href="advanced.html">Advanced</a>.</p>
+<div class="pager"><a href="bottles.html"><small>Previous</small><b>Bottles</b></a><a class="next" href="running-programs.html"><small>Next</small><b>Running programs</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#ways">Three ways to install</a><a href="#destination">Choosing a bottle</a><a href="#notes">Read the note on each program</a><a href="#cli">From Terminal</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

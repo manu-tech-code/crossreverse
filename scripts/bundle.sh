@@ -97,7 +97,28 @@ case "$EMBEDDED" in *dxmt*)
     cp "$C/x86_64-unix/winemetal.so" "$W/x86_64-unix/"
     cp "$C/x86_64-windows/winemetal.dll" "$W/x86_64-windows/"
     [ -f "$C/i386-windows/winemetal.dll" ] && [ -d "$W/i386-windows" ] && cp "$C/i386-windows/winemetal.dll" "$W/i386-windows/"
-  fi;;
+  fi
+  # DXMT's d3d11/dxgi/d3d10core are tagged "Wine builtin DLL". For a copy placed in a
+  # bottle, Wine reads that tag as "a placeholder" and loads its own d3d11/dxgi instead,
+  # so DXMT never runs (programs then see wined3d, feature level 9_3). Blank the tag so
+  # they load as ordinary native DLLs, like DXVK's. winemetal.dll stays a builtin.
+  python3 - "$APP/Contents/Resources/components/dxmt" <<'PY'
+import glob, os, sys
+tag = b"Wine builtin DLL"
+n = 0
+for arch in ("x86_64-windows", "i386-windows"):
+    for name in ("d3d11", "dxgi", "d3d10core"):
+        p = os.path.join(sys.argv[1], arch, name + ".dll")
+        if not os.path.isfile(p):
+            continue
+        data = open(p, "rb").read()
+        i = data.find(tag, 0, 0x200)
+        if i >= 0:
+            open(p, "wb").write(data[:i] + b"\0" * len(tag) + data[i + len(tag):])
+            n += 1
+print("DXMT: blanked the builtin tag in %d DLLs" % n)
+PY
+  ;;
 esac
 # Record file hashes for the bundled components, so `doctor` can verify them.
 for name in $EMBEDDED; do

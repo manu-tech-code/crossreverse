@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Old games · CrossReverse docs</title>
+<meta name="description" content="Old 4:3 games ask for display modes your Mac doesn&#x27;t have. Classic resolutions fakes them.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Old games · CrossReverse docs">
+<meta property="og:description" content="Old 4:3 games ask for display modes your Mac doesn&#x27;t have. Classic resolutions fakes them.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html" aria-current="page">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Old games</h1>
+<p class="intro">Old 4:3 games ask for display modes your Mac doesn't have. Classic resolutions fakes them.</p>
+<h2 id="problem">The problem</h2>
+<p>Older DirectX 9, DirectX 8 and DirectDraw games ask for modes such as 640×480 that modern Mac screens don't offer. Without them the game quits with an "unsupported resolution" error.</p>
+
+<h2 id="fix">Classic resolutions</h2>
+<p>Wine 10 and later can fake those modes. In a bottle, open <b>Settings → Display → Classic resolutions</b>:</p>
+<ul><li><b>Automatic</b> (default): turns it on for programs that import only DirectX 9, 8 or DirectDraw.</li><li><b>On</b>: always on. If the bottle's runtime is too old, CrossReverse moves the bottle to a newer Wine, and the bottle is upgraded on its next launch.</li><li><b>Off</b>: never.</li></ul>
+<pre class="code"><span class="p">$</span> crossreverse bottle set &quot;My App&quot; emulate-modes on
+<span class="c"># or: off, auto</span></pre>
+<p>The bundled Wine supports it. Runtimes that do are marked <code>classic-modes</code> in <code>crossreverse runtime list</code>.</p>
+<div class="note warn"><p class="label">HEADS UP</p><p>Moving a bottle back to an older Wine afterwards isn't supported. Keep DirectX 11 and 12 games, which need D3DMetal, in a separate Game Porting Toolkit bottle.</p></div>
+
+<h2 id="tips">Other tips for old games</h2>
+<ul><li>If a game looks wrong, try <b>wined3d</b> or <b>DXMT</b> under Graphics.</li><li>Set the bottle's Windows version to what the game was made for, such as Windows 7.</li><li>Some games need extras like DirectX 9 or .NET runtimes. Look for them in the catalog.</li></ul>
+<div class="pager"><a href="graphics.html"><small>Previous</small><b>Graphics and runtimes</b></a><a class="next" href="command-line.html"><small>Next</small><b>Command line</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#problem">The problem</a><a href="#fix">Classic resolutions</a><a href="#tips">Other tips for old games</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

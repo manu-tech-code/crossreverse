@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CrossReverse: run Windows apps on your Mac</title>
+<meta name="description" content="CrossReverse is a free, open source app that runs Windows software on macOS. Wine, DXVK and DXMT are bundled, so there is nothing else to download.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="CrossReverse: run Windows apps on your Mac">
+<meta property="og:description" content="CrossReverse is a free, open source app that runs Windows software on macOS. Wine, DXVK and DXMT are bundled, so there is nothing else to download.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+<header class="site-header">
+<a class="brand" href="index.html"><img src="img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="docs/index.html">Docs</a>
+<a href="agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<main id="main">
+<section class="hero">
+<div>
+<p class="kicker">v0.1.1 beta / free and open source</p>
+<h1>Windows apps.<br>On your Mac.</h1>
+<p class="lead">One app with Wine, DXVK and DXMT inside. Make a bottle, install a program, open it from Launchpad. Nothing else to download.</p>
+<div class="actions">
+<a class="btn btn-primary" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download for macOS ↓</a>
+<a class="btn btn-outline" href="docs/index.html">Read the docs</a>
+</div>
+<p class="meta">Apple silicon · macOS 11 or later · 501 MB</p>
+</div>
+<div>
+<div class="term">
+<div class="term-bar"><div class="term-dots"><i></i><i></i><i></i><span>Install from Terminal</span></div><button type="button" class="copy" data-copy-target="#install-cmds">Copy</button></div>
+<pre id="install-cmds"><span class="c"># download the app</span>
+<span class="p">$</span> curl -L -o /tmp/CrossReverse.dmg \
+    https://github.com/manu-tech-code/crossreverse/\
+releases/download/v0.1.1/CrossReverse-0.1.1.dmg
+
+<span class="c"># put it in Applications</span>
+<span class="p">$</span> hdiutil attach /tmp/CrossReverse.dmg -nobrowse
+<span class="p">$</span> cp -R /Volumes/CrossReverse/CrossReverse.app /Applications/
+<span class="p">$</span> hdiutil detach /Volumes/CrossReverse
+
+<span class="c"># this beta isn&#x27;t notarized yet</span>
+<span class="p">$</span> xattr -dr com.apple.quarantine /Applications/CrossReverse.app
+<span class="p">$</span> open -a CrossReverse</pre>
+</div>
+</div>
+</section>
+
+<div class="shot" style="margin-top:72px"><img src="img/bs-light.webp" width="1180" height="697" alt="CrossReverse showing the settings for a bottle named Steam: runtime, Windows version, graphics and synchronization"></div>
+
+<aside class="banner">
+<div><p class="kicker">New</p><h2>Let your AI agent set it up.</h2><p>Copy one prompt, paste it into any agent that can run commands on your Mac, and it installs CrossReverse and checks that Windows runs.</p></div>
+<a class="btn btn-light" href="agent/index.html">Get the prompt →</a>
+</aside>
+
+<section class="section" id="start">
+<p class="kicker">01 / How to use it</p>
+<h2 class="h-xl">Four steps from download to running.</h2>
+<div class="panel-box">
+<div class="tabs" role="tablist" aria-label="Setup steps">
+<button class="tab" role="tab" id="t1" aria-controls="p1" aria-selected="true"><span class="n">1</span>Install</button>
+<button class="tab" role="tab" id="t2" aria-controls="p2" aria-selected="false"><span class="n">2</span>Create a bottle</button>
+<button class="tab" role="tab" id="t3" aria-controls="p3" aria-selected="false"><span class="n">3</span>Add software</button>
+<button class="tab" role="tab" id="t4" aria-controls="p4" aria-selected="false"><span class="n">4</span>Run</button>
+</div>
+<div class="tabpanel" id="p1" role="tabpanel" aria-labelledby="t1"><div class="split">
+<div><h3>Install the app</h3><p>Open the disk image and drag CrossReverse into Applications. This beta isn't notarized yet, so the first time, right-click the app and choose Open.</p><p>If Rosetta 2 is missing, the app shows the one-line command to add it.</p><p><a href="docs/index.html"><b>Install guide in the docs →</b></a></p></div>
+<div class="wide drag">
+<figure><img src="img/icon.webp" alt="" width="96" height="96"><figcaption>CrossReverse</figcaption></figure>
+<svg width="64" height="24" viewBox="0 0 64 24" fill="none" stroke="#111" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h54M48 4l10 8-10 8"/></svg>
+<figure><div class="tile" style="background:#D63A08"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div><figcaption>Applications</figcaption></figure>
+</div></div></div>
+<div class="tabpanel" id="p2" role="tabpanel" aria-labelledby="t2"><div class="split">
+<div><h3>Create a bottle</h3><p>A bottle is a separate Windows for one program. Click the + next to Bottles, give it a name like Steam, and you're done. New bottles start as Windows 10, 64-bit.</p><p><a href="docs/bottles.html"><b>About bottles →</b></a></p></div>
+<div class="wide shot sm"><img src="img/bs-light.webp" width="1180" height="697" alt="A bottle named Steam in the CrossReverse sidebar"></div>
+</div></div>
+<div class="tabpanel" id="p3" role="tabpanel" aria-labelledby="t3"><div class="split">
+<div><h3>Install your software</h3><p>Open Install Software, pick a program from the catalog, choose a bottle and press Install. Or choose your own installer, or drop a setup.exe on the window.</p><pre class="code"><span class="p">$</span> crossreverse install steam</pre><p><a href="docs/installing-software.html"><b>Installing software →</b></a></p></div>
+<div class="wide shot sm"><img src="img/inst-light.webp" width="1180" height="697" alt="The Install Software screen with Steam selected and a new bottle as the destination"></div>
+</div></div>
+<div class="tabpanel" id="p4" role="tabpanel" aria-labelledby="t4"><div class="split">
+<div><h3>Open it like any Mac app</h3><p>Press Run Program in the bottle, or find the program in Launchpad or Spotlight. Graphics, classic resolutions and Retina mode live in the bottle's Settings tab.</p><p><a href="docs/graphics.html"><b>Graphics and settings →</b></a></p></div>
+<div class="wide shot sm"><img src="img/bs-light.webp" width="1180" height="697" alt="The bottle settings tab with graphics and display options"></div>
+</div></div>
+</div>
+</section>
+
+<section class="section">
+<div class="two-col">
+<div class="l"><p class="kicker">02 / What you get</p><h2 class="h-lg">Everything in the box.</h2></div>
+<div class="r"><div class="rows">
+<div class="row"><h3>Bottles</h3><p>Each program gets its own Windows. Duplicate, archive and restore them.</p></div>
+<div class="row"><h3>Wine, DXVK, DXMT</h3><p>Bundled in the app. Rosetta 2 is the only extra.</p></div>
+<div class="row"><h3>Install catalog</h3><p>Steam, 7-Zip and Notepad++ in one click, or any setup.exe.</p></div>
+<div class="row"><h3>Mac launchers</h3><p>Programs appear in Launchpad and Spotlight with their own icons.</p></div>
+<div class="row"><h3>Graphics per bottle</h3><p>Automatic, DXVK, DXMT or wined3d. D3DMetal if you add Apple's toolkit.</p></div>
+<div class="row"><h3>Classic resolutions</h3><p>Old 4:3 games get the modes they ask for.</p></div>
+<div class="row"><h3>Command line</h3><p>Everything also runs from Terminal.</p></div>
+</div></div>
+</div>
+</section>
+
+<section class="section">
+<p class="kicker">03 / Documentation</p>
+<h2 class="h-xl">Everything, written down.</h2>
+<div class="cards" style="margin-top:40px">
+<a class="card" href="docs/index.html"><h3>Getting started →</h3><p>Requirements, install and first launch.</p></a>
+<a class="card" href="docs/bottles.html"><h3>Bottles →</h3><p>Create, duplicate, archive and restore.</p></a>
+<a class="card" href="docs/installing-software.html"><h3>Installing software →</h3><p>Catalog, installers and drag and drop.</p></a>
+<a class="card" href="docs/graphics.html"><h3>Graphics →</h3><p>Pick DXVK, DXMT, wined3d or D3DMetal.</p></a>
+<a class="card" href="docs/command-line.html"><h3>Command line →</h3><p>Every command, with examples.</p></a>
+<a class="card" href="docs/troubleshooting.html"><h3>Troubleshooting →</h3><p>Fixes for the common snags.</p></a>
+</div>
+</section>
+
+<section class="cta">
+<h2>Get CrossReverse 0.1.1.</h2>
+<a class="btn btn-dark" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download .dmg ↓</a>
+</section>
+</main>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="index.html">Home</a><a href="docs/index.html">Docs</a><a href="agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="assets/site.js" defer></script>
+</body>
+</html>

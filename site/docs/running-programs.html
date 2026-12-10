@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Running programs · CrossReverse docs</title>
+<meta name="description" content="Open programs from the app, Launchpad or Spotlight, or run any .exe from the command line.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Running programs · CrossReverse docs">
+<meta property="og:description" content="Open programs from the app, Launchpad or Spotlight, or run any .exe from the command line.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html" aria-current="page">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Running programs</h1>
+<p class="intro">Open programs from the app, Launchpad or Spotlight, or run any .exe from the command line.</p>
+<h2 id="app">From the app</h2>
+<p>Select a bottle and press <b>Run Program…</b>, or open a program from the bottle's <b>Programs</b> tab. If a program doesn't add a Start Menu shortcut, use <b>Add Program…</b> and point to its <code>.exe</code>. It's added to the list and gets a launcher like the others.</p>
+
+<h2 id="launchers">From Launchpad and Spotlight</h2>
+<p>Installed programs get a small Mac app each, with the program's own icon, in <code>~/Applications/crossreverse/&lt;bottle&gt;/</code>. Launchpad and Spotlight find them like any other app, and you can drag them to the Dock. They open the program in its bottle with the settings you chose.</p>
+<p>Launchers are rebuilt automatically after you install or remove programs, rename a bottle or change its ID. To rebuild them by hand:</p>
+<pre class="code"><span class="p">$</span> crossreverse bottle sync &quot;My App&quot;</pre>
+
+<h2 id="quit">Quitting programs</h2>
+<p>Use the power button in the bottle's header. <b>Ask Windows programs to close</b> is the gentle option. <b>Force Quit</b> kills everything in that bottle at once, which helps when a program hangs.</p>
+
+<h2 id="cli">From Terminal</h2>
+<pre class="code"><span class="c"># run a program in a bottle</span>
+<span class="p">$</span> crossreverse run --bottle &quot;My App&quot; &quot;C:\Program Files\App\app.exe&quot;
+
+<span class="c"># open a document with its associated program</span>
+<span class="p">$</span> crossreverse start &quot;C:\Users\crossover\Documents\notes.txt&quot; --bottle &quot;My App&quot;
+
+<span class="c"># a shell inside the bottle&#x27;s environment</span>
+<span class="p">$</span> crossreverse shell --bottle &quot;My App&quot;
+
+<span class="c"># show what a run would do, without running it</span>
+<span class="p">$</span> crossreverse run --dry-run --bottle &quot;My App&quot; notepad</pre>
+<div class="pager"><a href="installing-software.html"><small>Previous</small><b>Installing software</b></a><a class="next" href="graphics.html"><small>Next</small><b>Graphics and runtimes</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#app">From the app</a><a href="#launchers">From Launchpad and Spotlight</a><a href="#quit">Quitting programs</a><a href="#cli">From Terminal</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

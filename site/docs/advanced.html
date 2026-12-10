@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Advanced · CrossReverse docs</title>
+<meta name="description" content="Where CrossReverse keeps things, and how to add your own recipes, compatibility rules and hooks.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Advanced · CrossReverse docs">
+<meta property="og:description" content="Where CrossReverse keeps things, and how to add your own recipes, compatibility rules and hooks.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html" aria-current="page">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Advanced</h1>
+<p class="intro">Where CrossReverse keeps things, and how to add your own recipes, compatibility rules and hooks.</p>
+<h2 id="data">Data folder</h2>
+<p>Everything lives in <code>~/Library/Application Support/crossreverse/</code>, or in <code>$CROSSREVERSE_HOME</code> if you set it.</p>
+<pre class="code">crossreverse.conf   defaults (runtime, template), paths, update feed
+runtimes.conf       registered runtimes and components
+Bottles/&lt;name&gt;/     one Wine prefix per bottle + bottle.conf, compat.toml, desktopdata/
+Runtimes/ Components/ Cache/   things CrossReverse downloaded
+recipes/*.toml      your own recipes (override built-ins by id)
+compat.d/*.toml     your compatibility rules
+scripts.d/NN.name   hook scripts</pre>
+<p>Launcher apps are in <code>~/Applications/crossreverse/&lt;bottle&gt;/</code>. Deleting a bottle moves it to the Trash and removes its launchers.</p>
+
+<h2 id="recipes">Your own recipes</h2>
+<p>A recipe is a small TOML file describing an install: dependencies, downloads with SHA-256 checks, installer arguments, registry changes, a Windows version and DLL overrides. Put yours in <code>recipes/*.toml</code>; one with the same id as a built-in replaces it. Run one directly with <code>crossreverse install FILE.toml</code>. You can also import CrossOver's .tie and .c4p files from the Install page. Those are marked untrusted.</p>
+
+<h2 id="compat">Compatibility rules</h2>
+<p>Rules in <code>compat.d/*.toml</code> apply fixes automatically when a matching program starts: set environment variables, DLL overrides or a graphics back end, or rewrite an executable or its arguments. Match on the executable or on a Steam app id. <code>crossreverse compat list</code> shows the rules and <code>compat check</code> shows which apply to a program.</p>
+
+<h2 id="hooks">Hook scripts</h2>
+<p>Executable files in <code>scripts.d/</code> are run in order of their numeric prefix when a bottle is created, upgraded, installed into, or about to be deleted (<code>create</code>, <code>upgrade</code>, <code>install</code>, <code>pre-delete</code>).</p>
+
+<h2 id="updates">Updates</h2>
+<p>CrossReverse can check a JSON update feed. Set the URL in <b>Settings → Updates</b> or with <code>crossreverse update feed URL</code>, then use <code>crossreverse update check</code> and <code>update download</code>.</p>
+<div class="pager"><a href="command-line.html"><small>Previous</small><b>Command line</b></a><a class="next" href="troubleshooting.html"><small>Next</small><b>Troubleshooting</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#data">Data folder</a><a href="#recipes">Your own recipes</a><a href="#compat">Compatibility rules</a><a href="#hooks">Hook scripts</a><a href="#updates">Updates</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Command line · CrossReverse docs</title>
+<meta name="description" content="Everything in the app is also a command. This page lists them all.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Command line · CrossReverse docs">
+<meta property="og:description" content="Everything in the app is also a command. This page lists them all.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html" aria-current="page">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Command line</h1>
+<p class="intro">Everything in the app is also a command. This page lists them all.</p>
+<h2 id="setup">Using the command line</h2>
+<p>The tool is inside the app. Add an alias to use the short name:</p>
+<pre class="code"><span class="p">$</span> echo &#x27;alias crossreverse=&quot;/Applications/CrossReverse.app/Contents/MacOS/crossreverse&quot;&#x27; &gt;&gt; ~/.zshrc
+<span class="p">$</span> source ~/.zshrc
+<span class="p">$</span> crossreverse --help</pre>
+<p>Commands that take a bottle use <code>--bottle NAME</code>. Without it they use the default bottle.</p>
+
+<h2 id="commands">Commands</h2>
+<div class="table"><div class="tr"><b>Bottles</b><span><code style="white-space:pre-wrap">bottle list | create | info | rename | copy | archive | restore | delete --yes | default</code></span></div><div class="tr"><b>Settings</b><span><code style="white-space:pre-wrap">bottle set NAME graphics auto|wined3d|dxvk|dxmt|d3dmetal
+bottle set NAME sync msync|esync|none
+bottle set NAME emulate-modes on|off|auto
+bottle env-var …    bottle dll …</code></span></div><div class="tr"><b>Launchers</b><span><code style="white-space:pre-wrap">bottle sync    bottle menus    bottle launcher NAME EXE</code></span></div><div class="tr"><b>Recipes</b><span><code style="white-space:pre-wrap">recipes list | search | show
+install ID|FILE.toml</code></span></div><div class="tr"><b>Compat rules</b><span><code style="white-space:pre-wrap">compat list | check</code></span></div><div class="tr"><b>Runtimes</b><span><code style="white-space:pre-wrap">runtime list | add | install | uninstall | default
+component add | install</code></span></div><div class="tr"><b>Running</b><span><code style="white-space:pre-wrap">run [--dry-run]    start DOC    shell    env    quit [--wait]</code></span></div><div class="tr"><b>Other</b><span><code style="white-space:pre-wrap">doctor    update check | download | feed URL</code></span></div></div>
+<p>Run any command with <code>--help</code> for its options, for example <code>crossreverse bottle archive --help</code>.</p>
+
+<h2 id="examples">Examples</h2>
+<pre class="code"><span class="c"># install Steam into its own bottle</span>
+<span class="p">$</span> crossreverse install steam
+
+<span class="c"># install from your own installer</span>
+<span class="p">$</span> crossreverse install --installer ~/Downloads/Setup.exe --new-bottle &quot;My App&quot;
+
+<span class="c"># run a program</span>
+<span class="p">$</span> crossreverse run --bottle &quot;My App&quot; &quot;C:\Program Files\App\app.exe&quot;
+
+<span class="c"># change graphics and sync</span>
+<span class="p">$</span> crossreverse bottle set &quot;My App&quot; graphics dxvk
+<span class="p">$</span> crossreverse bottle set &quot;My App&quot; sync msync
+
+<span class="c"># back up and restore</span>
+<span class="p">$</span> crossreverse bottle archive &quot;My App&quot; my-app.crbottle
+<span class="p">$</span> crossreverse bottle restore my-app.crbottle
+
+<span class="c"># check everything</span>
+<span class="p">$</span> crossreverse doctor</pre>
+<div class="pager"><a href="old-games.html"><small>Previous</small><b>Old games</b></a><a class="next" href="advanced.html"><small>Next</small><b>Advanced</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#setup">Using the command line</a><a href="#commands">Commands</a><a href="#examples">Examples</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

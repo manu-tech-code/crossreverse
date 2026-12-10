@@ -11,6 +11,7 @@ mod theme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use crossreverse_core::bottle::{
     FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES, FLAG_METAL_HUD, SECTION_DLL, SECTION_ENV,
@@ -141,8 +142,22 @@ struct InstallForm {
     unlisted_args: String,
 }
 
+/// What the update banner shows; shared with the background jobs.
+#[derive(Default)]
+struct UpdateUi {
+    info: Option<update::UpdateInfo>,
+    /// "Later" was pressed for this run.
+    dismissed: bool,
+    /// Downloading or installing.
+    busy: bool,
+    error: Option<String>,
+    /// The new version is in place; close so the helper can swap and relaunch.
+    quit: bool,
+}
+
 struct App {
     ctx: Ctx,
+    upd: Arc<Mutex<UpdateUi>>,
     load_error: Option<String>,
     catalog: Catalog,
     view: View,
@@ -227,6 +242,7 @@ impl App {
             .to_string();
         i18n::set_language(ctx.settings.language());
         let mut app = App {
+            upd: Arc::default(),
             catalog: Catalog::load(&ctx.settings.user_dir),
             ctx,
             load_error,
@@ -333,28 +349,116 @@ impl App {
                 Ok(format!("{} recipes", r.recipes))
             });
         }
-        if app
-            .ctx
-            .settings
-            .file
-            .get_bool("Updates", "AutoCheck")
-            .unwrap_or(false)
-            && app.screenshot.is_none()
+        if update::auto_check(&app.ctx.settings)
+            && (app.screenshot.is_none() || std::env::var_os("CROSSREVERSE_GUI_UPDATE_CHECK").is_some())
         {
-            if let Some(feed) = update::feed_url(&app.ctx.settings) {
-                app.spawn("Check for updates", move |_, _| {
-                    match update::check(&feed) {
-                        Ok(None) => Ok(format!(
-                            "CrossReverse {} is up to date",
-                            update::CURRENT_VERSION
-                        )),
-                        Ok(Some(i)) => Ok(format!("version {} is available: {}", i.version, i.url)),
-                        Err(e) => Err(e.to_string()),
-                    }
-                });
-            }
+            app.check_for_update();
         }
         app
+    }
+
+    /// Looks at the update feed; a newer version shows the banner.
+    fn check_for_update(&mut self) {
+        let Some(feed) = update::feed_url(&self.ctx.settings) else {
+            return;
+        };
+        let upd = self.upd.clone();
+        self.spawn("Check for updates", move |_, _| match update::check(&feed) {
+            Ok(None) => Ok(format!(
+                "CrossReverse {} is up to date",
+                update::CURRENT_VERSION
+            )),
+            Ok(Some(i)) => {
+                let msg = format!("version {} is available", i.version);
+                let mut u = upd.lock().unwrap();
+                u.info = Some(i);
+                u.dismissed = false;
+                Ok(msg)
+            }
+            Err(e) => Err(e.to_string()),
+        });
+    }
+
+    /// Downloads, verifies and installs the update, then closes the app so
+    /// the helper can swap it in and open the new version.
+    fn install_update(&mut self, info: update::UpdateInfo) {
+        let upd = self.upd.clone();
+        {
+            let mut u = upd.lock().unwrap();
+            u.busy = true;
+            u.error = None;
+        }
+        let cache = self.ctx.settings.cache_dir();
+        self.spawn(format!("Update to {}", info.version), move |_, log| {
+            let r = update::download(&info, &cache, &mut |p| log.progress(p))
+                .and_then(|archive| update::install(&archive, &mut |p| log.progress(p)));
+            let mut u = upd.lock().unwrap();
+            match r {
+                Ok(()) => {
+                    u.quit = true;
+                    Ok("Restarting into the new version".into())
+                }
+                Err(e) => {
+                    u.busy = false;
+                    u.error = Some(e.to_string());
+                    Err(e.to_string())
+                }
+            }
+        });
+    }
+
+    fn update_banner(&mut self, ui: &mut Ui) {
+        let (info, busy, error) = {
+            let u = self.upd.lock().unwrap();
+            if u.dismissed && !u.busy {
+                return;
+            }
+            (u.info.clone(), u.busy, u.error.clone())
+        };
+        let Some(info) = info else { return };
+        let mut install = false;
+        let mut later = false;
+        theme::callout(ui, Tone::Accent, icon::ARROW_CIRCLE_DOWN, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(theme::strong(format!(
+                        "CrossReverse {} is available",
+                        info.version
+                    )));
+                    let sub = if busy {
+                        "Downloading and installing. CrossReverse restarts when it is done.".to_string()
+                    } else {
+                        match &info.notes {
+                            Some(n) if !n.is_empty() => n.clone(),
+                            _ => format!("You have {}.", update::CURRENT_VERSION),
+                        }
+                    };
+                    theme::muted(ui, sub);
+                    if let Some(e) = &error {
+                        ui.colored_label(Palette::of(ui).danger, format!("Update failed: {e}"));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if busy {
+                        ui.spinner();
+                    } else {
+                        if theme::button(ui, Kind::Primary, None, "Update Now").clicked() {
+                            install = true;
+                        }
+                        if theme::button(ui, Kind::Ghost, None, "Later").clicked() {
+                            later = true;
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        if later {
+            self.upd.lock().unwrap().dismissed = true;
+        }
+        if install {
+            self.install_update(info);
+        }
     }
 
     fn rescan_found(&mut self) {
@@ -701,12 +805,14 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.label(theme::strong(text).size(12.5));
                                 ui.add_space(-7.0);
+                                // With no default chosen, new bottles use the first
+                                // usable runtime, so show that one.
                                 let rt = self
                                     .ctx
-                                    .settings
-                                    .default_runtime()
-                                    .unwrap_or("no runtime")
-                                    .to_string();
+                                    .runtimes
+                                    .resolve(None, self.ctx.settings.default_runtime())
+                                    .map(|r| r.name)
+                                    .unwrap_or_else(|_| "no runtime".to_string());
                                 ui.label(
                                     RichText::new(format!("Default runtime: {rt}"))
                                         .size(11.0)
@@ -2992,29 +3098,16 @@ impl App {
                         if theme::button(ui, Kind::Ghost, Some(icon::ARROWS_CLOCKWISE), "Check Now")
                             .clicked()
                         {
-                            let feed = self.feed_url.trim().to_string();
-                            self.spawn("Check for updates", move |_, _| {
-                                match update::check(&feed) {
-                                    Ok(None) => Ok(format!(
-                                        "CrossReverse {} is up to date",
-                                        update::CURRENT_VERSION
-                                    )),
-                                    Ok(Some(i)) => {
-                                        Ok(format!("version {} is available: {}", i.version, i.url))
-                                    }
-                                    Err(e) => Err(e.to_string()),
-                                }
-                            });
+                            self.ctx
+                                .settings
+                                .file
+                                .set("Updates", "FeedURL", self.feed_url.trim());
+                            self.check_for_update();
                         }
                     });
                     theme::divider(ui);
                     theme::form_row(ui, tr("Check for app updates at launch"), None, |ui| {
-                        let mut auto = self
-                            .ctx
-                            .settings
-                            .file
-                            .get_bool("Updates", "AutoCheck")
-                            .unwrap_or(false);
+                        let mut auto = update::auto_check(&self.ctx.settings);
                         if toggle(ui, &mut auto).changed() {
                             self.ctx
                                 .settings
@@ -4064,6 +4157,7 @@ impl eframe::App for App {
                     });
                     ui.add_space(10.0);
                 }
+                self.update_banner(ui);
                 match self.view {
                     View::Bottles => self.bottles_view(ui),
                     View::Install => self.install_view(ui),
@@ -4072,6 +4166,9 @@ impl eframe::App for App {
                 }
             });
         self.dialogs(&ctx);
+        if self.upd.lock().unwrap().quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         self.frames += 1;
         if let Some(out) = self.screenshot.clone() {

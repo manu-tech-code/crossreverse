@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Getting started · CrossReverse docs</title>
+<meta name="description" content="CrossReverse runs Windows programs on a Mac. It bundles Wine, DXVK and DXMT, so installing the app is all the setup there is.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Getting started · CrossReverse docs">
+<meta property="og:description" content="CrossReverse runs Windows programs on a Mac. It bundles Wine, DXVK and DXMT, so installing the app is all the setup there is.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html" aria-current="page">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Getting started</h1>
+<p class="intro">CrossReverse runs Windows programs on a Mac. It bundles Wine, DXVK and DXMT, so installing the app is all the setup there is.</p>
+<div class="note"><p class="label">REQUIREMENTS</p><ul><li>A Mac with Apple silicon (M1 or later)</li><li>macOS 11 or later</li><li>Rosetta 2, because Wine runs as an Intel program. The app shows the install command if it's missing.</li></ul></div>
+
+<h2 id="install">1. Install the app</h2>
+<p>Download <a href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">CrossReverse-0.1.1.dmg</a>, open it, and drag CrossReverse into Applications.</p>
+<div class="note warn"><p class="label">FIRST LAUNCH</p><p>This beta isn't notarized by Apple yet, so macOS blocks it the first time. Right-click CrossReverse and choose <b>Open</b>, then confirm. Or remove the block in Terminal:</p><pre class="code"><span class="p">$</span> xattr -dr com.apple.quarantine /Applications/CrossReverse.app</pre></div>
+<p>Prefer Terminal for everything? The whole install is five commands:</p>
+<pre class="code"><span class="p">$</span> curl -L -o /tmp/CrossReverse.dmg https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg
+<span class="p">$</span> hdiutil attach /tmp/CrossReverse.dmg -nobrowse
+<span class="p">$</span> cp -R /Volumes/CrossReverse/CrossReverse.app /Applications/
+<span class="p">$</span> hdiutil detach /Volumes/CrossReverse
+<span class="p">$</span> xattr -dr com.apple.quarantine /Applications/CrossReverse.app</pre>
+<p>Or <a href="../agent/index.html">let an agent do it</a>.</p>
+
+<h2 id="check">2. Check your setup</h2>
+<p>Open the app. The bottom-left corner shows whether the system is ready. For a full report, run <code>crossreverse doctor</code>. It checks Rosetta, runtimes, graphics components and bottles, and prints the fix for anything missing.</p>
+<pre class="code"><span class="c"># the command line tool lives inside the app</span>
+<span class="p">$</span> /Applications/CrossReverse.app/Contents/MacOS/crossreverse doctor</pre>
+<p>To type just <code>crossreverse</code>, add an alias to your shell:</p>
+<pre class="code"><span class="p">$</span> echo &#x27;alias crossreverse=&quot;/Applications/CrossReverse.app/Contents/MacOS/crossreverse&quot;&#x27; &gt;&gt; ~/.zshrc</pre>
+
+<h2 id="first">3. Run your first program</h2>
+<ol><li>Click <b>+</b> next to Bottles and name a bottle.</li><li>Open <b>Install Software</b>, pick a program, press <b>Install</b>.</li><li>When it finishes, press <b>Run Program…</b> or open it from Launchpad.</li></ol>
+<p>Each step has its own page: <a href="bottles.html">bottles</a>, <a href="installing-software.html">installing software</a>, <a href="running-programs.html">running programs</a>.</p>
+
+<h2 id="concepts">Core ideas</h2>
+<div class="concepts">
+<div><h3>Bottle</h3><p>A separate Windows environment. One per program keeps them from interfering with each other.</p></div>
+<div><h3>Runtime</h3><p>The Wine build that runs a bottle. A recent Wine ships inside the app.</p></div>
+<div><h3>Graphics layer</h3><p>What turns DirectX into something your Mac's GPU understands: DXVK, DXMT, wined3d or D3DMetal.</p></div>
+<div><h3>Launcher</h3><p>A small Mac app for each installed program, so it shows up in Launchpad and Spotlight.</p></div>
+</div>
+<div class="pager"><a class="next" href="updating.html"><small>Next</small><b>Updating</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#install">1. Install the app</a><a href="#check">2. Check your setup</a><a href="#first">3. Run your first program</a><a href="#concepts">Core ideas</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

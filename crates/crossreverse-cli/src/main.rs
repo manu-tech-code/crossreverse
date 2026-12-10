@@ -356,6 +356,8 @@ enum UpdateCmd {
     Check,
     /// Download the newer version into the cache.
     Download,
+    /// Download the newer version, replace this app with it and reopen it.
+    Install,
     /// Set the update feed URL.
     Feed { url: String },
     /// Check for updates automatically when the app starts: on or off.
@@ -1627,7 +1629,7 @@ fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
         return Ok(());
     }
     let feed = update::feed_url(&ctx.settings)
-        .context("no update feed configured; set one with `crossreverse update feed URL`")?;
+        .context("no update feed available")?;
     match update::check(&feed)? {
         None => println!("crossreverse {} is up to date", update::CURRENT_VERSION),
         Some(info) => {
@@ -1639,9 +1641,13 @@ fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
             if let Some(n) = &info.notes {
                 println!("{n}");
             }
-            if matches!(c, UpdateCmd::Download) {
+            if matches!(c, UpdateCmd::Download | UpdateCmd::Install) {
                 let path = update::download(&info, &ctx.settings.cache_dir(), &mut cli_progress)?;
                 println!("Downloaded to {}", path.display());
+                if matches!(c, UpdateCmd::Install) {
+                    update::install(&path, &mut cli_progress)?;
+                    println!("Installing; CrossReverse reopens in a few seconds.");
+                }
             }
         }
     }

@@ -321,11 +321,13 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
     let d3dm = good.iter().any(|r| r.has_d3dmetal);
     out.push(check(
         "D3DMetal",
-        if d3dm { Status::Ok } else { Status::Warn },
+        // Optional extra: DXVK and DXMT cover DirectX 11 and older, so its absence is
+        // not something a new user needs a warning about.
+        Status::Ok,
         if d3dm {
             "available (DirectX 11/12 via Metal)"
         } else {
-            "not available: DirectX 12 games need Apple's Game Porting Toolkit"
+            "not installed (optional): DirectX 12 games need Apple's Game Porting Toolkit"
         },
         (!d3dm).then_some(
             "install Game Porting Toolkit from developer.apple.com (it cannot be redistributed)",
@@ -512,6 +514,6 @@ mod tests {
             .any(|c| c.name == "runtime gone" && c.status == Status::Fail));
         assert!(checks
             .iter()
-            .any(|c| c.name == "D3DMetal" && c.status == Status::Warn));
+            .any(|c| c.name == "D3DMetal" && c.status == Status::Ok && c.detail.contains("not installed")));
     }
 }

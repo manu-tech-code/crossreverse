@@ -1,0 +1,6 @@
+{
+  "version": "0.1.1",
+  "url": "https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg",
+  "sha256": "bf2f5eb8574c7c6294998e6dcfe03604ba74c4749b5c5f03becc29191f962766",
+  "notes": "Fixes DirectX 11 games with the DXMT graphics layer, adds in-app updates and clearer system checks."
+}

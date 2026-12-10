@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bottles · CrossReverse docs</title>
+<meta name="description" content="A bottle is a separate Windows environment for one program, so programs never interfere with each other.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Bottles · CrossReverse docs">
+<meta property="og:description" content="A bottle is a separate Windows environment for one program, so programs never interfere with each other.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html" aria-current="page">Bottles</a><a href="installing-software.html">Installing software</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.1</p>
+<h1>Bottles</h1>
+<p class="intro">A bottle is a separate Windows environment for one program, so programs never interfere with each other.</p>
+<h2 id="create">Create a bottle</h2>
+<p>Click <b>+</b> next to Bottles in the sidebar and name the bottle. New bottles start as Windows 10, 64-bit, using the runtime set as your default. You can change both later in the bottle's Settings tab.</p>
+<p>One bottle per program is a good habit: if a program needs odd settings or a particular Windows version, it won't affect anything else. Installing from the catalog creates a fresh bottle for you.</p>
+<div class="shot"><img src="../img/bs-light.webp" width="1180" height="697" alt="A bottle named Steam with its tabs and settings" loading="lazy"></div>
+
+<h2 id="tabs">The bottle's tabs</h2>
+<ul><li><b>Programs</b>: what you can run. <b>Add Program…</b> adds one that isn't listed.</li><li><b>Installed</b>: the software installed in the bottle, with an Uninstall button.</li><li><b>Windows Tools</b>: the usual Windows utilities, such as the command prompt and file explorer.</li><li><b>Logs</b>: what happened when programs ran. Look here first when something fails.</li><li><b>Settings</b>: runtime, Windows version, graphics, synchronization and display options.</li></ul>
+<p>The buttons beside <b>Install…</b> open a Terminal inside the bottle, open its C: drive in Finder, and quit programs. Quit asks Windows programs to close politely, restarts like Windows does, or force-quits everything in the bottle.</p>
+
+<h2 id="manage">Rename, duplicate, archive</h2>
+<p>The <b>…</b> menu has:</p>
+<ul><li><b>Rename…</b> and <b>Duplicate…</b></li><li><b>Archive…</b>: packs the bottle into one <code>.crbottle</code> file you can keep as a backup or restore on another Mac.</li><li><b>Repair Bottle</b>: restores Windows system files that antivirus software removed.</li><li><b>Upgrade Now</b>: applies pending bottle template upgrades.</li><li><b>New Bottle ID</b>: gives the bottle a new identity and rebuilds its launchers.</li><li><b>Export Installer Package…</b>: a macOS .pkg that installs the bottle for all users.</li><li><b>Delete Bottle…</b>: moves the bottle to the Trash and removes its launchers.</li></ul>
+<p>From Terminal:</p>
+<pre class="code"><span class="p">$</span> crossreverse bottle list
+<span class="p">$</span> crossreverse bottle archive &quot;My App&quot; my-app.crbottle
+<span class="p">$</span> crossreverse bottle restore my-app.crbottle
+<span class="p">$</span> crossreverse bottle default &quot;My App&quot;</pre>
+<p>The <b>default</b> bottle is the one used when a command doesn't name a bottle.</p>
+<div class="pager"><a href="updating.html"><small>Previous</small><b>Updating</b></a><a class="next" href="installing-software.html"><small>Next</small><b>Installing software</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#create">Create a bottle</a><a href="#tabs">The bottle's tabs</a><a href="#manage">Rename, duplicate, archive</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>

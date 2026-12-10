@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up CrossReverse with an AI agent</title>
+<meta name="description" content="Copy a prompt, paste it into any AI agent that can run commands on your Mac, and it installs CrossReverse, installs your program, or diagnoses a problem.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Set up CrossReverse with an AI agent">
+<meta property="og:description" content="Copy a prompt, paste it into any AI agent that can run commands on your Mac, and it installs CrossReverse, installs your program, or diagnoses a problem.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html">Docs</a>
+<a href="../agent/index.html" aria-current="page">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg">Download</a>
+</nav>
+</header>
+<main id="main">
+<section class="agent-hero">
+<p class="kicker">Agent setup</p>
+<h1>Hand the setup to your agent.</h1>
+<p>Copy a prompt, paste it into any AI agent that can run commands on your Mac, and it does the work: it installs CrossReverse, installs your program, or works out why something isn't running.</p>
+</section>
+
+<div class="panel-box" style="margin-top:48px">
+<div class="tabs" role="tablist" aria-label="Prompts"><button class="tab" role="tab" id="at1" aria-controls="ap1" aria-selected="true"><span class="n">1</span>Set up CrossReverse</button><button class="tab" role="tab" id="at2" aria-controls="ap2" aria-selected="false"><span class="n">2</span>Install a program</button><button class="tab" role="tab" id="at3" aria-controls="ap3" aria-selected="false"><span class="n">3</span>Fix a problem</button></div>
+<div class="tabpanel" id="ap1" role="tabpanel" aria-labelledby="at1">
+<h2 class="sr-only">Set up CrossReverse</h2>
+<p class="blurb" style="margin-top:0">Installs the app, checks the setup and proves Windows runs. Start here.</p>
+<div style="margin-top:18px"><div class="term">
+<div class="term-bar"><div class="term-dots"><i></i><i></i><i></i><span>Prompt for your agent</span></div><button type="button" class="copy big" data-copy-target="#prompt1">Copy prompt</button></div>
+<pre id="prompt1" class="wrap-lines">You are setting up CrossReverse, an app that runs Windows software on macOS, on this Mac. Show me each command before you run it. If anything fails or looks different from what I describe, stop and ask me.
+
+1. Check this Mac. It must be Apple silicon (uname -m prints arm64) and macOS 11 or later (sw_vers). If not, stop and tell me.
+2. Download the disk image to a temporary location:
+   curl -L -o /tmp/CrossReverse.dmg https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.1/CrossReverse-0.1.1.dmg
+3. Mount it, copy the app to /Applications, then unmount:
+   hdiutil attach /tmp/CrossReverse.dmg -nobrowse
+   cp -R /Volumes/CrossReverse/CrossReverse.app /Applications/
+   hdiutil detach /Volumes/CrossReverse
+4. This beta is not notarized. Remove the quarantine flag:
+   xattr -dr com.apple.quarantine /Applications/CrossReverse.app
+5. Check the setup and read the output carefully:
+   /Applications/CrossReverse.app/Contents/MacOS/crossreverse doctor
+   If Rosetta 2 is missing, ask me first, then run: softwareupdate --install-rosetta --agree-to-license
+6. Create a test bottle and confirm Windows runs in it:
+   /Applications/CrossReverse.app/Contents/MacOS/crossreverse bottle create test
+   /Applications/CrossReverse.app/Contents/MacOS/crossreverse run --bottle test cmd /c ver
+   The output should mention Microsoft Windows 10.
+7. Tell me what you installed and where, and how to open the app (open -a CrossReverse).
+
+Rules: do not use sudo unless I approve it. Do not download anything except the disk image above. Do not change any other settings.</pre>
+</div></div>
+<p class="hint">Needs an Apple silicon Mac. It will ask before using sudo or installing Rosetta 2.</p>
+</div>
+<div class="tabpanel" id="ap2" role="tabpanel" aria-labelledby="at2">
+<h2 class="sr-only">Install a program</h2>
+<p class="blurb" style="margin-top:0">Installs one Windows program into its own bottle. Replace [PROGRAM] with its name.</p>
+<div style="margin-top:18px"><div class="term">
+<div class="term-bar"><div class="term-dots"><i></i><i></i><i></i><span>Prompt for your agent</span></div><button type="button" class="copy big" data-copy-target="#prompt2">Copy prompt</button></div>
+<pre id="prompt2" class="wrap-lines">CrossReverse is already installed on this Mac. Its command line tool is /Applications/CrossReverse.app/Contents/MacOS/crossreverse (called crossreverse below). Help me install [PROGRAM] in its own bottle. Show me each command before you run it.
+
+1. Look for a built-in recipe: crossreverse recipes search &quot;[PROGRAM]&quot;. If there is a match, install it with: crossreverse install RECIPE_ID
+2. If there is no recipe, ask me for the path to the installer (.exe or .msi), then run: crossreverse install --installer &quot;PATH&quot; --new-bottle &quot;[PROGRAM]&quot;
+3. When it finishes, run crossreverse bottle list and check that the bottle exists.
+4. Tell me how to open the program: from the CrossReverse window, or from Launchpad or Spotlight (launchers are in ~/Applications/crossreverse/).
+5. If the program is a DirectX game, tell me which graphics layer is set and that I can change it with: crossreverse bottle set &quot;[PROGRAM]&quot; graphics dxvk (or dxmt, or wined3d).
+
+Rules: do not download installers on your own. Ask me for the file or the link. Do not use sudo.</pre>
+</div></div>
+<p class="hint">Run the setup prompt first. Replace [PROGRAM] with the name of the app you want.</p>
+</div>
+<div class="tabpanel" id="ap3" role="tabpanel" aria-labelledby="at3">
+<h2 class="sr-only">Fix a problem</h2>
+<p class="blurb" style="margin-top:0">Diagnoses a program that crashes, shows a black screen or will not start. Replace BOTTLE.</p>
+<div style="margin-top:18px"><div class="term">
+<div class="term-bar"><div class="term-dots"><i></i><i></i><i></i><span>Prompt for your agent</span></div><button type="button" class="copy big" data-copy-target="#prompt3">Copy prompt</button></div>
+<pre id="prompt3" class="wrap-lines">A Windows program is not working in CrossReverse. Diagnose it. Do not change anything until you have told me what you found and I have said yes. The command line tool is /Applications/CrossReverse.app/Contents/MacOS/crossreverse (called crossreverse below).
+
+1. Run crossreverse doctor and summarize any warnings.
+2. Run crossreverse bottle list, then crossreverse bottle info &quot;BOTTLE&quot;.
+3. Run the program from the terminal so its output is visible, and show me the last 50 lines:
+   crossreverse run --bottle &quot;BOTTLE&quot; &quot;C:\path\to\program.exe&quot;
+4. Suggest one change at a time and wait for my OK before making it:
+   - another graphics layer: crossreverse bottle set &quot;BOTTLE&quot; graphics dxvk (or dxmt, or wined3d)
+   - classic resolutions for an old 4:3 game: crossreverse bottle set &quot;BOTTLE&quot; emulate-modes on
+   - another sync mode: crossreverse bottle set &quot;BOTTLE&quot; sync msync
+5. After each change, run the program again and tell me what changed.
+
+Note: games that need kernel-level anti-cheat cannot run. DirectX 12 games need Apple&#x27;s Game Porting Toolkit. If either applies, tell me instead of trying fixes.</pre>
+</div></div>
+<p class="hint">Replace BOTTLE with the name of the bottle, and the path with the program that fails.</p>
+</div>
+</div>
+
+<section class="section">
+<div class="two-col">
+<div class="l"><p class="kicker">How it works</p><h2 class="h-lg">Four things happen.</h2></div>
+<div class="steps4">
+<div><div class="big">1</div><h3>You copy a prompt</h3><p>Pick the task above and press Copy. Swap any [BRACKETED] words for your own.</p></div>
+<div><div class="big">2</div><h3>Your agent runs the steps</h3><p>It shows each command before running it, using the tool built into the app.</p></div>
+<div><div class="big">3</div><h3>It checks its own work</h3><p>It runs <code>crossreverse doctor</code> and a Windows test, and reports what it found.</p></div>
+<div class="hl"><div class="big">4</div><h3>You stay in control</h3><p>The prompts forbid <code>sudo</code> without your OK and any extra downloads.</p></div>
+</div>
+</div>
+</section>
+
+<section class="section">
+<div class="callout">
+<div><h2>Read it before you paste it.</h2><p>Any agent can make mistakes, so skim the prompt first. Everything it runs is in the open: the download link points at this project's GitHub release, and the commands are the same ones in the docs.</p></div>
+<a class="btn btn-outline" style="background:#fff" href="../docs/index.html">Prefer to do it by hand? Docs →</a>
+</div>
+</section>
+</main>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>
