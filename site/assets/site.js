@@ -6,22 +6,90 @@
 
   // ---- per-page behaviour -------------------------------------------------
 
-  // Copy buttons: <button class="copy" data-copy-target="#id"> copies that element's text.
+  // Copy buttons. Terminal blocks get a copy icon automatically; a button with
+  // data-copy-target="#id" copies that element instead (the install block, the agent prompts).
+  var ICON_COPY = '<svg class="i-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+  var ICON_DONE = '<svg class="i-done" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+
+  // What to put on the clipboard. A prompt for an agent is copied as written. A terminal
+  // block is copied as commands you can paste straight into Terminal: no "$ " prompts and no
+  // "# comment" lines (zsh does not accept those when pasted).
+  function textFor(el) {
+    var raw = el.innerText.replace(/\r/g, '');
+    if (el.classList.contains('wrap-lines')) return raw.replace(/\n{3,}/g, '\n\n').trim();
+    var out = [];
+    raw.split('\n').forEach(function (line) {
+      if (/^\s*#/.test(line)) return;
+      out.push(line.replace(/^\s*\$\s?/, ''));
+    });
+    return out.join('\n').replace(/\n{2,}/g, '\n').trim();
+  }
+
+  function copyText(text, onDone, el) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { onDone(true); }, function () { select(el); onDone(false); });
+    } else { select(el); onDone(false); }
+  }
+
+  function wire(btn, el) {
+    var textual = !btn.classList.contains('icon');
+    var label = btn.querySelector('.copy-label');
+    var idle = label ? label.textContent : '';
+    var timer = null;
+    btn.addEventListener('click', function () {
+      copyText(textFor(el), function (ok) {
+        btn.classList.add('done');
+        btn.setAttribute('aria-label', ok ? 'Copied' : 'Press ⌘C to copy');
+        if (label) label.textContent = ok ? 'Copied' : 'Press ⌘C';
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          btn.classList.remove('done');
+          btn.setAttribute('aria-label', 'Copy to clipboard');
+          if (label) label.textContent = idle;
+        }, 2000);
+      }, el);
+    });
+    if (textual && !btn.querySelector('svg')) btn.insertAdjacentHTML('afterbegin', ICON_COPY + ICON_DONE);
+  }
+
+  function makeButton(extra) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'copy icon' + (extra || '');
+    b.setAttribute('aria-label', 'Copy to clipboard');
+    b.title = 'Copy';
+    b.innerHTML = ICON_COPY + ICON_DONE;
+    return b;
+  }
+
   function bindCopy(scope) {
+    // Buttons already in the markup.
     scope.querySelectorAll('[data-copy-target]').forEach(function (btn) {
-      var idle = btn.textContent;
-      btn.addEventListener('click', function () {
-        var el = document.querySelector(btn.getAttribute('data-copy-target'));
-        if (!el) return;
-        var text = el.innerText.replace(/\n{3,}/g, '\n\n').trim();
-        var done = function (label) {
-          btn.textContent = label;
-          setTimeout(function () { btn.textContent = idle; }, 2000);
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () { done('Copied'); }, function () { select(el); done('Press ⌘C'); });
-        } else { select(el); done('Press ⌘C'); }
-      });
+      var el = document.querySelector(btn.getAttribute('data-copy-target'));
+      if (!el) return;
+      if (!btn.querySelector('.copy-label')) {
+        btn.innerHTML = '<span class="copy-label">' + btn.textContent + '</span>';
+      }
+      wire(btn, el);
+    });
+    // A terminal window without a button gets an icon in its title bar.
+    scope.querySelectorAll('.term').forEach(function (t) {
+      var bar = t.querySelector('.term-bar'), pre = t.querySelector('pre');
+      if (!bar || !pre || bar.querySelector('.copy')) return;
+      var b = makeButton();
+      bar.appendChild(b);
+      wire(b, pre);
+    });
+    // A bare command block gets an icon in its corner.
+    scope.querySelectorAll('pre.code').forEach(function (pre) {
+      if (pre.closest('.term') || pre.parentNode.classList.contains('code-wrap')) return;
+      var box = document.createElement('div');
+      box.className = 'code-wrap';
+      pre.parentNode.insertBefore(box, pre);
+      box.appendChild(pre);
+      var b = makeButton(' corner');
+      box.appendChild(b);
+      wire(b, pre);
     });
   }
   function select(el) {
@@ -96,6 +164,7 @@
     bindTabs(scope);
     bindTheme(scope);
     revealCurrentDoc(scope);
+    if (window.CRDemos) window.CRDemos.bind(scope);
   }
 
   // ---- in-place navigation ------------------------------------------------
