@@ -38,10 +38,21 @@ use tasks::{TaskLog, TaskState, Tasks};
 use theme::{icon, Kind, Palette, Tone};
 
 fn main() -> eframe::Result {
+    // Debug: `CROSSREVERSE_GUI_SCALE=2` renders a larger window at the same layout, for sharp screenshots.
+    let scale = shot_scale();
+    // Debug: `CROSSREVERSE_GUI_POS=x,y` opens the window there (to pick a Retina display).
+    let pos = std::env::var("CROSSREVERSE_GUI_POS").ok().and_then(|v| {
+        let (x, y) = v.split_once(',')?;
+        Some([x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?])
+    });
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(p) = pos {
+        viewport = viewport.with_position(p);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("CrossReverse")
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size([1180.0 * scale, 760.0 * scale])
             .with_min_inner_size([920.0, 600.0])
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
@@ -205,10 +216,21 @@ struct App {
     auto_create: bool,
 }
 
+fn shot_scale() -> f32 {
+    std::env::var("CROSSREVERSE_GUI_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| (1.0..=4.0).contains(v))
+        .unwrap_or(1.0)
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx
             .set_pixels_per_point(cc.egui_ctx.pixels_per_point().max(1.0));
+        if shot_scale() > 1.0 {
+            cc.egui_ctx.set_zoom_factor(shot_scale());
+        }
         theme::install(&cc.egui_ctx);
         match std::env::var("CROSSREVERSE_GUI_THEME").as_deref() {
             Ok("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
