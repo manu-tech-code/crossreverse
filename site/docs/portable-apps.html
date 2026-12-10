@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Portable apps and games · CrossReverse docs</title>
+<meta name="description" content="Some Windows software has no installer. It comes as a folder or an archive you unpack and run. Here is how to run those.">
+<meta name="theme-color" content="#FAFAF7">
+<meta property="og:title" content="Portable apps and games · CrossReverse docs">
+<meta property="og:description" content="Some Windows software has no installer. It comes as a folder or an archive you unpack and run. Here is how to run those.">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/webp" href="../img/icon.webp">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap wide">
+<header class="site-header">
+<a class="brand" href="../index.html"><img src="../img/icon.webp" alt="" width="30" height="30">CrossReverse</a>
+<nav class="nav" aria-label="Main">
+<a href="../docs/index.html" aria-current="page">Docs</a>
+<a href="../agent/index.html">Set up with an agent</a>
+<a href="https://github.com/manu-tech-code/crossreverse">GitHub ↗</a>
+<a class="btn-pill" href="https://github.com/manu-tech-code/crossreverse/releases/download/v0.1.2/CrossReverse-0.1.2.dmg">Download</a>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="side" aria-label="Documentation"><h2>START</h2><div><a href="index.html">Getting started</a><a href="updating.html">Updating</a></div><h2>USING THE APP</h2><div><a href="bottles.html">Bottles</a><a href="installing-software.html">Installing software</a><a href="portable-apps.html" aria-current="page">Portable apps and games</a><a href="running-programs.html">Running programs</a></div><h2>TUNING</h2><div><a href="graphics.html">Graphics and runtimes</a><a href="old-games.html">Old games</a></div><h2>REFERENCE</h2><div><a href="command-line.html">Command line</a><a href="advanced.html">Advanced</a><a href="troubleshooting.html">Troubleshooting</a></div><div><a class="accent" href="../agent/index.html">Agent setup →</a></div></nav>
+<main id="main" class="article">
+<p class="kicker">Documentation · v0.1.2</p>
+<h1>Portable apps and games</h1>
+<p class="intro">Some Windows software has no installer. It comes as a folder or an archive you unpack and run. Here is how to run those.</p>
+<p>This covers software you download or buy as a <b>.zip</b>, <b>.rar</b> or <b>.7z</b> file, or as a ready-made folder with an <code>.exe</code> inside and no <code>setup.exe</code>. People call these portable or extracted apps. Only run software you have a licence to use.</p>
+
+<h2 id="unpack">1. Unpack it</h2>
+<p>A <b>.zip</b> opens with a double-click in Finder. For <b>.rar</b> and <b>.7z</b>, use a free unarchiver such as The Unarchiver from the Mac App Store, or 7-Zip from Terminal:</p>
+<pre class="code"><span class="p">$</span> brew install sevenzip
+<span class="p">$</span> 7zz x &quot;MyGame.7z&quot;</pre>
+<p>Unpack into a normal folder with a short name and no unusual symbols, such as <code>MyGame</code>. If the archive has a password, enter the one the seller or author gave you.</p>
+
+<h2 id="place">2. Put the folder somewhere to keep it</h2>
+<p>Pick one of these. Both work, and neither needs an installer.</p>
+<ul><li><b>Inside the bottle.</b> Copy the folder to <code>~/Library/Application Support/crossreverse/Bottles/&lt;bottle&gt;/drive_c/Games/</code>. Windows sees it as <code>C:\Games\MyGame</code>. This is the tidiest choice, and a few programs behave better there.</li><li><b>Where it is.</b> Leave it in Documents or on an external drive. Windows sees your whole Mac under the <code>Z:</code> drive, so it can run from there too.</li></ul>
+<p>Move the folder after you add it and you will have to add it again, so choose the spot first.</p>
+
+<h2 id="bottle">3. Pick or make a bottle</h2>
+<p>Use a bottle you already have, or press <b>+</b> next to Bottles and create one. New bottles start as Windows 10, 64-bit, which suits almost everything. Keep one bottle per game if you want to change settings for it alone. See <a href="bottles.html">Bottles</a>.</p>
+
+<h2 id="add">4. Add the program</h2>
+<ol><li>Select the bottle and press <b>Add Program…</b>.</li><li>Choose the program's <code>.exe</code> and give it a name.</li><li>Press <b>Add</b>.</li></ol>
+<p>CrossReverse remembers the folder the program lives in and starts it from there, which many games need to find their own files. It also makes a launcher with the program's icon in <code>~/Applications/crossreverse/&lt;bottle&gt;/</code>, so Launchpad and Spotlight can open it.</p>
+<p><b>Which .exe?</b> Look for the one named after the game or app, often in the top folder. Skip files called <code>unins000.exe</code>, <code>vc_redist</code>, <code>CrashHandler</code>, <code>UnityCrashHandler64.exe</code> or <code>Config</code>. Some games keep the real program in a subfolder like <code>Binaries/Win64</code>, and the one in the top folder only starts a launcher.</p>
+
+<h2 id="extras">5. Install what it needs</h2>
+<p>Portable software often expects Windows parts that an installer would normally add. Look inside the folder for names like <code>_CommonRedist</code>, <code>redist</code>, <code>vcredist</code>, <code>DirectX</code> or <code>DotNet</code>. Don't run those installers by hand. Open <b>Install Software</b> and add the matching items to the same bottle instead:</p>
+<div class="table">
+<div class="tr"><b>Visual C++ 2015 to 2022</b><span>Fixes "MSVCP140.dll" and "VCRUNTIME140.dll" not found.</span></div>
+<div class="tr"><b>DirectX 9</b><span>Fixes "d3dx9_43.dll" and similar not found, common in older games.</span></div>
+<div class="tr"><b>.NET Framework 4.8</b><span>For tools that say they need .NET.</span></div>
+</div>
+<p>The error message names the missing file, so you can match it to the line above.</p>
+
+<h2 id="graphics">6. Choose the graphics layer</h2>
+<p>Leave <b>Best backend for each program</b> on first. If a game looks wrong or shows a black screen, set it by hand under <b>Settings → Graphics</b>: <b>DXMT</b> for DirectX 10 and 11, <b>DXVK</b> for DirectX 9, then <b>wined3d</b> as a fallback. See <a href="graphics.html">Graphics and runtimes</a>.</p>
+
+<h2 id="terminal">From Terminal</h2>
+<p>Run an extracted program without adding it first. <code>--workdir</code> sets the folder it starts in:</p>
+<pre class="code"><span class="p">$</span> crossreverse run --bottle &quot;My Game&quot; --workdir &quot;$HOME/Games/MyGame&quot; &quot;$HOME/Games/MyGame/MyGame.exe&quot;</pre>
+
+<h2 id="problems">If it doesn't start</h2>
+<div class="faq">
+<div><h3>Nothing happens</h3><p>Open the bottle's <b>Logs</b> tab, or run it from Terminal to see the messages. A "not found" line names the missing file.</p></div>
+<div><h3>A DLL is missing</h3><p>Install the matching item from step 5 into the same bottle, then try again.</p></div>
+<div><h3>It quits with "unsupported resolution"</h3><p>Turn <b>Classic resolutions</b> on in the bottle's Settings → Display. See <a href="old-games.html">Old games</a>.</p></div>
+<div><h3>Black screen or garbled graphics</h3><p>Try another graphics layer, as in step 6.</p></div>
+<div><h3>It says a file can't be written</h3><p>Move the folder into the bottle's <code>C:</code> drive, as in step 2. Some programs save next to themselves.</p></div>
+<div><h3>It starts, then asks to be run as administrator or to update</h3><p>Click through if it is the program's own check. Games that need an always-on launcher or kernel-level anti-cheat can't run.</p></div>
+</div>
+<p>Still stuck? Use the "Fix a problem" prompt on the <a href="../agent/index.html">agent setup page</a>, or see <a href="troubleshooting.html">Troubleshooting</a>.</p>
+<div class="pager"><a href="installing-software.html"><small>Previous</small><b>Installing software</b></a><a class="next" href="running-programs.html"><small>Next</small><b>Running programs</b></a></div>
+</main>
+<aside class="toc" aria-label="On this page"><h2>ON THIS PAGE</h2><div><a href="#unpack">1. Unpack it</a><a href="#place">2. Put the folder somewhere to keep it</a><a href="#bottle">3. Pick or make a bottle</a><a href="#add">4. Add the program</a><a href="#extras">5. Install what it needs</a><a href="#graphics">6. Choose the graphics layer</a><a href="#terminal">From Terminal</a><a href="#problems">If it doesn't start</a></div></aside>
+</div>
+<footer class="site-footer">
+<p style="margin:0">CrossReverse · open source, MIT or Apache-2.0</p>
+<span><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../agent/index.html">Agent setup</a><a href="https://github.com/manu-tech-code/crossreverse">GitHub</a></span>
+</footer>
+</div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>
