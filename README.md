@@ -55,7 +55,7 @@ scripts/bundle.sh
 ```
 
 `bundle.sh` produces `dist/CrossReverse.app`, which contains the GUI, the CLI
-and an embedded Wine with DXVK and DXMT (about 1 GB; the zip is about 470 MB), and a zip.
+and an embedded Wine with DXVK and DXMT (about 1 GB; the dmg is about 470 MB), and a `.dmg` installer.
 `WINE_APP="/path/to/Wine Devel.app"` picks the build to embed; by default it
 uses the newest one it finds. `WINE_APP=none` skips it. `DXVK_DIR` and
 `DXMT_DIR` (unpacked release folders) embed DXVK and DXMT the same way, so

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds dist/CrossReverse.app (GUI + bundled `crossreverse` CLI) and a zip.
+# Builds dist/CrossReverse.app (GUI + bundled `crossreverse` CLI) and a .dmg.
 #
 # Signing: ad hoc by default. For distribution set
 #   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
@@ -129,14 +129,22 @@ else
 fi
 codesign --verify --strict --verbose=1 "$APP"
 
-ZIP="dist/CrossReverse-$VERSION.zip"
-rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+# Disk image: the app next to an Applications shortcut, to drag it across.
+DMG="dist/CrossReverse-$VERSION.dmg"
+STAGE="$BUILD/dmg"
+rm -rf "$STAGE" "$DMG"
+mkdir -p "$STAGE"
+ditto "$APP" "$STAGE/CrossReverse.app"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -quiet -volname "CrossReverse" -srcfolder "$STAGE" -format UDZO -imagekey zlib-level=9 -ov "$DMG"
+rm -rf "$STAGE"
+if [ "$IDENTITY" != "-" ]; then
+  codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+fi
 
 if [ -n "${NOTARY_PROFILE:-}" ] && [ "$IDENTITY" != "-" ]; then
-  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
   xcrun stapler staple "$APP"
-  rm -f "$ZIP"
-  ditto -c -k --keepParent "$APP" "$ZIP"
 fi
-echo "Built $APP and $ZIP (signed: $IDENTITY)"
+echo "Built $APP and $DMG (signed: $IDENTITY)"
