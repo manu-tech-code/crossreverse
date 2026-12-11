@@ -111,6 +111,54 @@ fn brand_mark(painter: &egui::Painter, r: egui::Rect) {
     ));
 }
 
+/// A runtime with its `wine --version`, or the name of an unusable one and why.
+type RuntimeEntry =
+    Result<(crossreverse_core::runtime::WineRuntime, Option<String>), (String, String)>;
+
+/// Everything the Runtimes page needs from disk and from child processes.
+struct RuntimesSnapshot {
+    rosetta: bool,
+    /// Each runtime with its `wine --version`, or a name and the reason it is unusable.
+    runtimes: Vec<RuntimeEntry>,
+    /// Each graphics component with whether its DLL hashes match, and why.
+    components: Vec<(crossreverse_core::runtime::Component, Tone, String)>,
+}
+
+impl RuntimesSnapshot {
+    fn gather(registry: &RuntimeRegistry) -> Self {
+        let components = registry
+            .components()
+            .into_iter()
+            .map(|c| {
+                let (tone, tip) = match c.verify_manifest() {
+                    Ok(Some(p)) if p.is_empty() => (Tone::Success, "DLL hashes match".to_string()),
+                    Ok(Some(p)) => (
+                        Tone::Warning,
+                        format!("Changed since it was added:\n{}", p.join("\n")),
+                    ),
+                    _ => (Tone::Neutral, "No hash manifest yet".to_string()),
+                };
+                (c, tone, tip)
+            })
+            .collect();
+        RuntimesSnapshot {
+            rosetta: doctor::rosetta_available(),
+            runtimes: registry
+                .list()
+                .into_iter()
+                .map(|r| match r {
+                    Ok(rt) => {
+                        let version = rt.version();
+                        Ok((rt, version))
+                    }
+                    Err((name, e)) => Err((name, e.to_string())),
+                })
+                .collect(),
+            components,
+        }
+    }
+}
+
 /// Height of the macOS title bar area the content extends under.
 const TITLEBAR: f32 = 30.0;
 
@@ -222,8 +270,10 @@ struct App {
     selected: Option<String>,
     menus: HashMap<String, Vec<MenuEntry>>,
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    /// `wine --version` per runtime root (spawning Wine is slow).
-    versions: HashMap<PathBuf, Option<String>>,
+    /// What the Runtimes page shows. Gathering it spawns processes and hashes
+    /// files, so it is done once on a background thread, not on every frame.
+    runtimes_snap: Option<Arc<RuntimesSnapshot>>,
+    runtimes_job: Option<std::sync::mpsc::Receiver<RuntimesSnapshot>>,
     tasks: Tasks,
     activity_open: bool,
     new_bottle: Option<NewBottleForm>,
@@ -319,7 +369,8 @@ impl App {
             selected: None,
             menus: HashMap::new(),
             icons: HashMap::new(),
-            versions: HashMap::new(),
+            runtimes_snap: None,
+            runtimes_job: None,
             tasks: Tasks::new(cc.egui_ctx.clone()),
             activity_open: false,
             new_bottle: None,
@@ -590,6 +641,8 @@ impl App {
         self.catalog = Catalog::load(&self.ctx.settings.user_dir);
         self.ratings = RatingsFile::load(&self.ctx.settings.user_dir);
         self.apps_cache.clear();
+        self.runtimes_snap = None;
+        self.runtimes_job = None;
         self.bottles = self.ctx.store.list().unwrap_or_default();
         self.default_bottle = self.ctx.store.default_name().ok().flatten();
         self.menus.clear();
@@ -639,11 +692,26 @@ impl App {
         tex
     }
 
-    fn runtime_version(&mut self, rt: &crossreverse_core::runtime::WineRuntime) -> Option<String> {
-        self.versions
-            .entry(rt.root.clone())
-            .or_insert_with(|| rt.version())
-            .clone()
+    /// The Runtimes page's data, or `None` while it is still being gathered
+    /// (a repaint is requested when it is ready).
+    fn runtimes_snapshot(&mut self, egui_ctx: &egui::Context) -> Option<Arc<RuntimesSnapshot>> {
+        if let Some(rx) = &self.runtimes_job {
+            if let Ok(snap) = rx.try_recv() {
+                self.runtimes_snap = Some(Arc::new(snap));
+                self.runtimes_job = None;
+            }
+        }
+        if self.runtimes_snap.is_none() && self.runtimes_job.is_none() {
+            let registry = self.ctx.runtimes.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let egui_ctx = egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(RuntimesSnapshot::gather(&registry));
+                egui_ctx.request_repaint();
+            });
+            self.runtimes_job = Some(rx);
+        }
+        self.runtimes_snap.clone()
     }
 
     fn new_bottle_form(&self) -> NewBottleForm {
@@ -2729,7 +2797,11 @@ impl App {
             .id_salt("runtimes")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if !doctor::rosetta_available() {
+                let Some(snap) = self.runtimes_snapshot(ui.ctx()) else {
+                    theme::muted(ui, "Looking for runtimes…");
+                    return;
+                };
+                if !snap.rosetta {
                     let mut install = false;
                     theme::callout(ui, Tone::Danger, icon::WARNING, |ui| {
                         ui.label(theme::strong("Rosetta 2 is not installed"));
@@ -2748,21 +2820,20 @@ impl App {
 
                 let default = self.ctx.settings.default_runtime().map(str::to_string);
                 theme::section(ui, tr("Wine runtimes"), None, |ui| {
-                    let list = self.ctx.runtimes.list();
+                    let list = &snap.runtimes;
                     if list.is_empty() {
                         theme::muted(
                             ui,
                             "No runtimes yet. Install Wine or the Game Porting Toolkit into /Applications, or add a folder.",
                         );
                     }
-                    for (i, r) in list.into_iter().enumerate() {
+                    for (i, r) in list.iter().enumerate() {
                         if i > 0 {
                             theme::divider(ui);
                         }
                         ui.add_space(4.0);
                         match r {
-                            Ok(rt) => {
-                                let version = self.runtime_version(&rt);
+                            Ok((rt, version)) => {
                                 let is_default = default.as_deref() == Some(rt.name.as_str());
                                 ui.horizontal(|ui| {
                                     let (r, _) =
@@ -2898,20 +2969,9 @@ impl App {
                         tr("Graphics components"),
                         Some("DXVK, DXMT and a newer MoltenVK. DLL hashes are checked."),
                         |ui| {
-                            let comps = self.ctx.runtimes.components();
-                            for c in &comps {
+                            for (c, tone, tip) in &snap.components {
                                 ui.horizontal(|ui| {
-                                    let (tone, tip) = match c.verify_manifest() {
-                                        Ok(Some(p)) if p.is_empty() => {
-                                            (Tone::Success, "DLL hashes match".to_string())
-                                        }
-                                        Ok(Some(p)) => (
-                                            Tone::Warning,
-                                            format!("Changed since it was added:\n{}", p.join("\n")),
-                                        ),
-                                        _ => (Tone::Neutral, "No hash manifest yet".to_string()),
-                                    };
-                                    theme::chip(ui, &c.name, tone).on_hover_text(tip);
+                                    theme::chip(ui, &c.name, *tone).on_hover_text(tip);
                                     theme::path_label(ui, &c.root.display().to_string());
                                 });
                             }
