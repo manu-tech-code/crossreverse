@@ -198,8 +198,9 @@ pub fn resolve(
             }
             if backend == GraphicsBackend::Dxmt && !rt.has_winemetal {
                 return Err(unavailable(format!(
-                    "runtime '{}' lacks DXMT's winemetal.so in lib/wine/x86_64-unix",
-                    rt.name
+                    "runtime '{}' lacks DXMT's winemetal.so in lib/wine/{}",
+                    rt.name,
+                    rt.unix_dir_name()
                 )));
             }
             let comp = component(name).map_err(|e| unavailable(e.to_string()))?;

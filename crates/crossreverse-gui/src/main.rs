@@ -2783,6 +2783,7 @@ impl App {
                                     ui.add_space(48.0);
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     theme::chip(ui, rt.layout.as_str(), Tone::Neutral);
+                                    theme::chip(ui, rt.host_arch.as_str(), Tone::Neutral);
                                     for (on, f) in [
                                         (rt.has_d3dmetal, "D3DMetal"),
                                         (rt.has_wined3d, "wined3d"),

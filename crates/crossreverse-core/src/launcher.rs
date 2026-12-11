@@ -144,18 +144,21 @@ fn program_file(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
 
 /// Major macOS version (e.g. 14 for Sonoma), 0 when unknown.
 pub fn macos_major() -> u32 {
+    macos_version().0
+}
+
+/// (major, minor) macOS version, (0, 0) when unknown.
+pub fn macos_version() -> (u32, u32) {
     Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
         .output()
         .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .split('.')
-                .next()
-                .and_then(|m| m.parse().ok())
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut it = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+            (it.next().unwrap_or(0), it.next().unwrap_or(0))
         })
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
 }
 
 pub struct Launcher<'a> {
@@ -362,17 +365,20 @@ impl<'a> Launcher<'a> {
             None => env.remove(BACKEND_VAR),
         };
         env.insert(ACTIVE_BACKEND_VAR.into(), plan.backend.to_string());
-        // .NET 7/8 W^X breaks under Rosetta (CrossOver sets the same).
-        env.insert("DOTNET_EnableWriteXorExecute".into(), "0".into());
-        // Advertise AVX to x86_64 code under Rosetta unless explicitly disabled
-        // ("0" or empty means unset, because Rosetta treats any value as on).
-        match bottle_val("ROSETTA_ADVERTISE_AVX").or_else(|| host("ROSETTA_ADVERTISE_AVX")) {
-            Some(v) if v.is_empty() || v == "0" => {
-                env.remove("ROSETTA_ADVERTISE_AVX");
-                env_remove.push("ROSETTA_ADVERTISE_AVX".into());
-            }
-            _ => {
-                env.insert("ROSETTA_ADVERTISE_AVX".into(), "1".into());
+        // Rosetta-only tweaks; an arm64-native Wine host does not run under Rosetta.
+        if runtime.host_arch.needs_rosetta() {
+            // .NET 7/8 W^X breaks under Rosetta (CrossOver sets the same).
+            env.insert("DOTNET_EnableWriteXorExecute".into(), "0".into());
+            // Advertise AVX to x86_64 code under Rosetta unless explicitly disabled
+            // ("0" or empty means unset, because Rosetta treats any value as on).
+            match bottle_val("ROSETTA_ADVERTISE_AVX").or_else(|| host("ROSETTA_ADVERTISE_AVX")) {
+                Some(v) if v.is_empty() || v == "0" => {
+                    env.remove("ROSETTA_ADVERTISE_AVX");
+                    env_remove.push("ROSETTA_ADVERTISE_AVX".into());
+                }
+                _ => {
+                    env.insert("ROSETTA_ADVERTISE_AVX".into(), "1".into());
+                }
             }
         }
         let debug = opts
@@ -1503,6 +1509,34 @@ echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe
         assert!(p.env_remove.contains(&"ROSETTA_ADVERTISE_AVX".to_string()));
         assert!(!p.env.contains_key("XDG_DATA_HOME"));
         assert_eq!(p.argv, [OsString::from("env")]);
+    }
+
+    #[test]
+    fn arm64_host_skips_rosetta_environment() {
+        let e = setup(&["wined3d.so"], &[]);
+        let root = e.runtimes.get("rt").unwrap().root;
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = || {
+            l.prepare(
+                Some("b"),
+                RunMode::Unix {
+                    program: "env".into(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap()
+        };
+        let p = run();
+        assert_eq!(
+            p.env.get("ROSETTA_ADVERTISE_AVX").map(String::as_str),
+            Some("1")
+        );
+        assert!(p.env.contains_key("DOTNET_EnableWriteXorExecute"));
+        crate::runtime::testutil::write_macho(&root.join("bin/wineserver"), "arm64");
+        let p = run();
+        assert!(!p.env.contains_key("ROSETTA_ADVERTISE_AVX"));
+        assert!(!p.env.contains_key("DOTNET_EnableWriteXorExecute"));
     }
 
     #[test]

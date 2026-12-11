@@ -104,10 +104,11 @@ pub fn bundle(
                 Ok(rt) => {
                     let _ = writeln!(
                         rts,
-                        "{} {} {} d3dmetal={} wined3d={} vulkan={} winemetal={} version={}",
+                        "{} {} {} host={} d3dmetal={} wined3d={} vulkan={} winemetal={} version={}",
                         rt.name,
                         rt.layout.as_str(),
                         rt.root.display(),
+                        rt.host_arch.as_str(),
                         rt.has_d3dmetal,
                         rt.has_wined3d,
                         rt.has_vulkan,

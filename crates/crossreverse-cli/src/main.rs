@@ -949,7 +949,7 @@ fn runtime_cmd(ctx: &mut Ctx, c: RuntimeCmd) -> Result<()> {
                         } else {
                             " "
                         };
-                        let mut feats = vec![rt.layout.as_str()];
+                        let mut feats = vec![rt.layout.as_str(), rt.host_arch.as_str()];
                         if rt.has_d3dmetal {
                             feats.push("d3dmetal");
                         }
@@ -1565,7 +1565,9 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                         bottle: Some(b.name.clone()),
                         ..Default::default()
                     };
-                    launch(ctx, &l, p.mode())?;
+                    // A panel's exit status isn't meaningful to scripts; a
+                    // failure is already explained by `launch` itself.
+                    let _ = launch(ctx, &l, p.mode())?;
                 }
             }
         }
