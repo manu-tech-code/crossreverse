@@ -440,6 +440,7 @@ impl<'a> Launcher<'a> {
             && !matches!(mode, RunMode::Wineserver { .. })
             && want_retina != applied_retina)
             .then_some(want_retina);
+        let workdir = resolve_workdir(opts.workdir.as_deref(), &bottle);
         Ok(PreparedLaunch {
             bottle,
             runtime,
@@ -449,7 +450,7 @@ impl<'a> Launcher<'a> {
             env,
             env_remove,
             argv,
-            workdir: opts.workdir.clone(),
+            workdir,
             log_file: opts.log_file.clone(),
             detach: opts.detach,
             capture: opts.capture || opts.detach,
@@ -916,6 +917,24 @@ fn mode_emulation_argv(rt: &WineRuntime, on: bool) -> Vec<OsString> {
     })
 }
 
+/// Resolves the working directory, converting Windows paths (e.g. `Z:\Users\...`)
+/// to their Unix equivalents via the bottle's dosdevices symlinks.
+fn resolve_workdir(workdir: Option<&Path>, bottle: &Bottle) -> Option<PathBuf> {
+    let wd = workdir?;
+    let s = wd.to_string_lossy();
+    // Windows path: single drive letter, colon, then backslash or forward slash.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        crate::desktop::windows_to_unix(&bottle.path, &s).or_else(|| Some(wd.to_path_buf()))
+    } else {
+        Some(wd.to_path_buf())
+    }
+}
+
 /// The Unix path of the program a launch runs, when it can be found:
 /// a Unix path, a Windows path inside the bottle, or a `.lnk` target.
 fn program_unix_path(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
@@ -953,6 +972,19 @@ fn command(p: &PreparedLaunch) -> Command {
 }
 
 fn spawn(p: &PreparedLaunch) -> Result<std::process::Child> {
+    // Validate the working directory early so a missing workdir does not
+    // produce a misleading "wine64: No such file or directory" error.
+    if let Some(d) = &p.workdir {
+        if !d.exists() {
+            return Err(crate::error::Error::Io {
+                path: d.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "working directory not found",
+                ),
+            });
+        }
+    }
     let mut c = command(p);
     if let Some(log) = &p.log_file {
         let f = OpenOptions::new()
@@ -1625,5 +1657,35 @@ echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe
             .any(|w| w.contains("DLSS needs the D3DMetal")));
         assert_eq!(p.retina_update, None);
         assert!(p.template_steps.is_empty());
+    }
+
+    #[test]
+    fn resolve_workdir_converts_windows_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let bottle_path = t.path().join("bottle");
+        let drive_c = bottle_path.join("drive_c");
+        let game_dir = drive_c.join("Games/MyGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(bottle_path.join("dosdevices")).unwrap();
+        symlink("../drive_c", bottle_path.join("dosdevices/c:")).unwrap();
+
+        // Create a minimal bottle
+        fs::write(bottle_path.join(BOTTLE_MARKER), "").unwrap();
+        let bottle = Bottle::open("bottle", &bottle_path).unwrap();
+
+        // Windows path -> Unix path
+        let result = resolve_workdir(Some(Path::new("C:\\Games\\MyGame")), &bottle);
+        assert_eq!(result, Some(game_dir));
+
+        // Unix path passes through unchanged
+        let unix = t.path().join("some/dir");
+        let result = resolve_workdir(Some(unix.as_path()), &bottle);
+        assert_eq!(result, Some(unix));
+
+        // None passes through
+        let result = resolve_workdir(None, &bottle);
+        assert_eq!(result, None);
     }
 }
