@@ -372,7 +372,8 @@ impl App {
             });
         }
         if update::auto_check(&app.ctx.settings)
-            && (app.screenshot.is_none() || std::env::var_os("CROSSREVERSE_GUI_UPDATE_CHECK").is_some())
+            && (app.screenshot.is_none()
+                || std::env::var_os("CROSSREVERSE_GUI_UPDATE_CHECK").is_some())
         {
             app.check_for_update();
         }
@@ -385,19 +386,21 @@ impl App {
             return;
         };
         let upd = self.upd.clone();
-        self.spawn("Check for updates", move |_, _| match update::check(&feed) {
-            Ok(None) => Ok(format!(
-                "CrossReverse {} is up to date",
-                update::CURRENT_VERSION
-            )),
-            Ok(Some(i)) => {
-                let msg = format!("version {} is available", i.version);
-                let mut u = upd.lock().unwrap();
-                u.info = Some(i);
-                u.dismissed = false;
-                Ok(msg)
+        self.spawn("Check for updates", move |_, _| {
+            match update::check(&feed) {
+                Ok(None) => Ok(format!(
+                    "CrossReverse {} is up to date",
+                    update::CURRENT_VERSION
+                )),
+                Ok(Some(i)) => {
+                    let msg = format!("version {} is available", i.version);
+                    let mut u = upd.lock().unwrap();
+                    u.info = Some(i);
+                    u.dismissed = false;
+                    Ok(msg)
+                }
+                Err(e) => Err(e.to_string()),
             }
-            Err(e) => Err(e.to_string()),
         });
     }
 
@@ -448,7 +451,8 @@ impl App {
                         info.version
                     )));
                     let sub = if busy {
-                        "Downloading and installing. CrossReverse restarts when it is done.".to_string()
+                        "Downloading and installing. CrossReverse restarts when it is done."
+                            .to_string()
                     } else {
                         match &info.notes {
                             Some(n) if !n.is_empty() => n.clone(),
@@ -641,6 +645,9 @@ impl App {
             let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
             let mut opts = LaunchOptions {
                 detach,
+                // No terminal here: keep the output so a failure can be
+                // explained.
+                capture: true,
                 ..Default::default()
             };
             if let Some(ch) = debug_preset.as_deref().and_then(logs::channels) {
@@ -673,18 +680,42 @@ impl App {
                     ""
                 }
             ));
-            let status = launcher.execute(p).map_err(|e| e.to_string())?;
-            if detach {
-                Ok("started".into())
-            } else {
-                let b = c.store.open(Some(&bottle)).map_err(|e| e.to_string())?;
-                if let Ok(r) = desktop::sync(&b, &c.settings.launchers_dir(), &cli_executable()) {
-                    if !r.created.is_empty() {
-                        log.line(format!("{} launcher(s) added", r.created.len()));
+            let report = launcher.execute_reported(p).map_err(|e| e.to_string())?;
+            if let Some(l) = &report.log_file {
+                log.set_log(l.clone());
+            }
+            if report.failed() {
+                // Say why, in the task list, instead of a bare exit code.
+                for f in &report.diagnosis.findings {
+                    log.line(format!("✗ {}", f.title));
+                    if !f.hint.is_empty() {
+                        log.line(format!("   {}", f.hint));
                     }
                 }
-                Ok(format!("exited ({status})"))
+                for l in &report.diagnosis.excerpt {
+                    log.line(format!("   {l}"));
+                }
+                if let Some(l) = &report.log_file {
+                    log.line(format!("   full output: {}", l.display()));
+                }
+                return Err(report
+                    .diagnosis
+                    .headline()
+                    .unwrap_or_else(|| "The program did not run".into()));
             }
+            if report.running() {
+                return Ok("running".into());
+            }
+            let b = c.store.open(Some(&bottle)).map_err(|e| e.to_string())?;
+            if let Ok(r) = desktop::sync(&b, &c.settings.launchers_dir(), &cli_executable()) {
+                if !r.created.is_empty() {
+                    log.line(format!("{} launcher(s) added", r.created.len()));
+                }
+            }
+            Ok(match report.status {
+                Some(s) => format!("exited ({s})"),
+                None => "finished".into(),
+            })
         });
     }
 
@@ -1439,7 +1470,10 @@ impl App {
                 });
                 let mut remove = false;
                 resp.context_menu(|ui| {
-                    if ui.button(format!("{}  {}", icon::PLAY, tr("Open"))).clicked() {
+                    if ui
+                        .button(format!("{}  {}", icon::PLAY, tr("Open")))
+                        .clicked()
+                    {
                         self.launch(
                             &b.name,
                             RunMode::Start {
@@ -1461,7 +1495,11 @@ impl App {
                     }
                     ui.separator();
                     if ui
-                        .button(format!("{}  {}", icon::MINUS_CIRCLE, tr("Remove from Programs")))
+                        .button(format!(
+                            "{}  {}",
+                            icon::MINUS_CIRCLE,
+                            tr("Remove from Programs")
+                        ))
                         .on_hover_text("Deletes only the shortcut; the program stays where it is")
                         .clicked()
                     {
@@ -3432,14 +3470,9 @@ impl App {
                     .cloned()
                     .ok_or_else(|| "the bottle is gone".to_string())
                     .and_then(|b| {
-                        desktop::add_program(
-                            &b,
-                            Path::new(form.exe.trim()),
-                            &form.name,
-                            &form.args,
-                        )
-                        .map(|_| b)
-                        .map_err(|e| e.to_string())
+                        desktop::add_program(&b, Path::new(form.exe.trim()), &form.name, &form.args)
+                            .map(|_| b)
+                            .map_err(|e| e.to_string())
                     });
                 match added {
                     Ok(b) => {

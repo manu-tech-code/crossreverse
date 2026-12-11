@@ -10,15 +10,17 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bottle::{
     Bottle, WineArch, BOTTLE_MARKER, FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES,
     FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE,
 };
 use crate::compat::{CompatRule, RuleSet};
+use crate::diagnose::{Diagnosis, Ended};
 use crate::error::{Error, IoContext, Result};
 use crate::graphics::{self, BackendPlan, GraphicsBackend, ACTIVE_BACKEND_VAR, BACKEND_VAR};
 use crate::lock::BottleLock;
@@ -64,7 +66,20 @@ pub struct LaunchOptions {
     /// Start in its own process group and return without waiting
     /// (used by launcher apps so the applet can quit).
     pub detach: bool,
+    /// Record the program's output in a log file in the bottle's log folder
+    /// (unless `log_file` names one) so a failure can be explained. For
+    /// callers with no terminal to show output on; implied by `detach`.
+    pub capture: bool,
 }
+
+/// How long a detached launch is watched before it is reported as running.
+/// A program that dies at startup (missing DLL, bad exe, crash) does so well
+/// within this.
+pub const DETACH_WATCH: Duration = Duration::from_secs(6);
+
+/// `WINEDEBUG` used when output is captured for diagnosis: errors only, so
+/// logs stay small and the launch stays fast.
+pub const CAPTURE_DEBUG_CHANNELS: &str = "-all,err+all";
 
 /// Default `WINEDEBUG` when a log file is requested; matches the channels
 /// CrossOver enables for its "debug log" option.
@@ -86,6 +101,8 @@ pub struct PreparedLaunch {
     pub workdir: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub detach: bool,
+    /// Capture output to an automatic log (see [`LaunchOptions::capture`]).
+    pub capture: bool,
     pub needs_upgrade: bool,
     /// Id of the compatibility rule applied, if any.
     pub compat_rule: Option<String>,
@@ -365,6 +382,8 @@ impl<'a> Launcher<'a> {
             .unwrap_or_else(|| {
                 if opts.log_file.is_some() {
                     LOG_DEBUG_CHANNELS.into()
+                } else if opts.capture || opts.detach {
+                    CAPTURE_DEBUG_CHANNELS.into()
                 } else {
                     "-all".into()
                 }
@@ -433,6 +452,7 @@ impl<'a> Launcher<'a> {
             workdir: opts.workdir.clone(),
             log_file: opts.log_file.clone(),
             detach: opts.detach,
+            capture: opts.capture || opts.detach,
             needs_upgrade,
             compat_rule: rule.map(|r| r.id),
             mode_emulation,
@@ -562,8 +582,19 @@ impl<'a> Launcher<'a> {
         Ok(resync)
     }
 
-    /// Runs a prepared launch and waits for it.
-    pub fn execute(&self, mut p: PreparedLaunch) -> Result<ExitStatus> {
+    /// Runs a prepared launch and waits for it. Callers that can tell the
+    /// user what went wrong should use [`Launcher::execute_reported`].
+    pub fn execute(&self, p: PreparedLaunch) -> Result<ExitStatus> {
+        let r = self.execute_reported(p)?;
+        Ok(r.status
+            .unwrap_or_else(|| std::os::unix::process::ExitStatusExt::from_raw(0)))
+    }
+
+    /// Runs a prepared launch and reports how it went: its exit, the log it
+    /// left (when output was captured) and, if it failed, why. A detached
+    /// launch is watched for [`DETACH_WATCH`] so a program that dies at
+    /// startup is reported instead of "started".
+    pub fn execute_reported(&self, mut p: PreparedLaunch) -> Result<LaunchReport> {
         let mut resync = false;
         {
             let _lock = BottleLock::acquire(&p.bottle.path)?;
@@ -669,12 +700,22 @@ impl<'a> Launcher<'a> {
                 log_hook_problems(&p.bottle, vec![format!("launcher resync failed: {e}")]);
             }
         }
-        let mut child = spawn(&p)?;
-        if p.detach {
-            // Exit status is unknown; report success once started.
-            return Ok(std::os::unix::process::ExitStatusExt::from_raw(0));
+        if p.log_file.is_none() && p.capture {
+            // Best effort: a missing log must never stop the program.
+            p.log_file = crate::logs::new_log_path(&p.bottle, &launch_label(&p.argv)).ok();
         }
-        child.wait().at(&p.argv[0])
+        let started = Instant::now();
+        let mut child = spawn(&p)?;
+        let status = if p.detach {
+            wait_up_to(&mut child, DETACH_WATCH).at(&p.argv[0])?
+        } else {
+            Some(child.wait().at(&p.argv[0])?)
+        };
+        Ok(LaunchReport::new(
+            status,
+            p.log_file.clone(),
+            started.elapsed(),
+        ))
     }
 
     /// Creates and initialises a bottle from `template` (CrossOver:
@@ -943,6 +984,99 @@ fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
     }
 }
 
+/// The outcome of one launch.
+#[derive(Debug, Clone)]
+pub struct LaunchReport {
+    /// How it ended; `None` while a detached program was still running when
+    /// the watch ended.
+    pub status: Option<ExitStatus>,
+    /// Where its output was captured.
+    pub log_file: Option<PathBuf>,
+    pub elapsed: Duration,
+    pub diagnosis: Diagnosis,
+}
+
+impl LaunchReport {
+    fn new(status: Option<ExitStatus>, log_file: Option<PathBuf>, elapsed: Duration) -> Self {
+        let ended = status.map_or(Ended::Running, Ended::from_status);
+        let output = log_file
+            .as_deref()
+            .map(|l| crate::diagnose::read_output(l, 256 * 1024))
+            .unwrap_or_default();
+        let mut diagnosis = crate::diagnose::analyze(&output, ended);
+        // A program that is still running has not failed, whatever noise it
+        // logged so far.
+        if ended == Ended::Running {
+            diagnosis.findings.retain(|f| !f.fatal);
+        }
+        LaunchReport {
+            status,
+            log_file,
+            elapsed,
+            diagnosis,
+        }
+    }
+
+    /// Still running after the watch window.
+    pub fn running(&self) -> bool {
+        self.status.is_none()
+    }
+
+    /// The program did not run: it failed outright, or it ended at once and
+    /// its output names a fatal cause even though it exited cleanly.
+    pub fn failed(&self) -> bool {
+        match self.status {
+            None => false,
+            Some(s) => {
+                Ended::from_status(s).is_failure()
+                    || (self.elapsed < DETACH_WATCH && self.diagnosis.has_fatal())
+            }
+        }
+    }
+
+    /// What to tell the user about a failure: the cause, what to try and
+    /// where the log is. `None` when the launch did not fail.
+    pub fn failure_message(&self) -> Option<String> {
+        if !self.failed() {
+            return None;
+        }
+        let mut s = String::from("The program did not run.\n");
+        let why = self.diagnosis.explain();
+        if !why.is_empty() {
+            s.push_str(&why);
+            s.push('\n');
+        }
+        if let Some(l) = &self.log_file {
+            s.push_str(&format!("Log: {}", l.display()));
+        }
+        Some(s.trim_end().to_string())
+    }
+}
+
+/// A short name for a launch's log file: the program being run.
+fn launch_label(argv: &[OsString]) -> String {
+    argv.iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy())
+        .find(|a| !a.starts_with('-') && !a.starts_with('/') || a.contains('.'))
+        .map(|a| a.into_owned())
+        .unwrap_or_else(|| "run".into())
+}
+
+/// Waits for a child for at most `limit`; `None` if it is still running.
+fn wait_up_to(child: &mut std::process::Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(Some(s));
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Waits for the bottle's wineserver to exit so the registry is flushed.
 fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
     let mut w = p.clone();
@@ -1104,6 +1238,63 @@ mod tests {
         pe[i..i + 9].copy_from_slice(b"DDRAW.dll");
         fs::write(&exe, pe).unwrap();
         exe.to_string_lossy().into_owned()
+    }
+
+    /// Replaces the registered runtime's `wine` with a script.
+    fn set_wine_script(e: &Env, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let wine = e._t.path().join("rt/bin/wine");
+        fs::write(&wine, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&wine, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn failed_launches_explain_themselves() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(
+            &e,
+            "case \"$1\" in wineboot|reg) exit 0;; esac\n\
+echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe) not found' >&2\nexit 1",
+        );
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = RunMode::Exe {
+            program: "app.exe".into(),
+            args: vec![],
+        };
+
+        // Detached (a launcher app): the failure is reported, not "started".
+        let opts = LaunchOptions {
+            detach: true,
+            ..Default::default()
+        };
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        assert_eq!(p.env["WINEDEBUG"], CAPTURE_DEBUG_CHANNELS);
+        let r = l.execute_reported(p).unwrap();
+        assert!(r.failed() && !r.running());
+        let msg = r.failure_message().unwrap();
+        assert!(
+            msg.contains("VCRUNTIME140.dll") && msg.contains("vcrun2022"),
+            "{msg}"
+        );
+        assert!(r.log_file.as_ref().unwrap().exists());
+
+        // Attached with capture (the GUI): same explanation.
+        let opts = LaunchOptions {
+            capture: true,
+            ..Default::default()
+        };
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        let r = l.execute_reported(p).unwrap();
+        assert!(r.failure_message().unwrap().contains("VCRUNTIME140.dll"));
+
+        // A silent crash still says something, and a clean run says nothing.
+        set_wine_script(&e, "case \"$1\" in wineboot|reg) exit 0;; esac\nexit 7");
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        let msg = l.execute_reported(p).unwrap().failure_message().unwrap();
+        assert!(msg.contains("exit code 7"), "{msg}");
+        set_wine_script(&e, "exit 0");
+        let p = l.prepare(Some("b"), run, &opts).unwrap();
+        assert!(l.execute_reported(p).unwrap().failure_message().is_none());
     }
 
     #[test]

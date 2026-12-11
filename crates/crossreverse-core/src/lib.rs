@@ -8,6 +8,7 @@ pub mod config;
 pub mod crosstie;
 pub mod desktop;
 pub mod detect;
+pub mod diagnose;
 pub mod doctor;
 pub mod error;
 pub mod feed;
