@@ -52,6 +52,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: viewport
             .with_title("CrossReverse")
+            // An empty icon tells eframe not to set one. Left unset, it replaces the
+            // Dock icon from the app bundle with its own default while we run.
+            .with_icon(egui::IconData::default())
             .with_inner_size([1180.0 * scale, 760.0 * scale])
             .with_min_inner_size([920.0, 600.0])
             .with_fullsize_content_view(true)
@@ -65,6 +68,47 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// The app icon (packaging/make-icon.swift) painted into `r`: a window and an app
+/// tile with two arrows passing between them. Same artwork, in a flat colour.
+fn brand_mark(painter: &egui::Painter, r: egui::Rect) {
+    let k = r.width() / 224.0; // the artwork is drawn on a 224 unit tile
+    let pt = |x: f32, y: f32| egui::pos2(r.min.x + (x - 16.0) * k, r.min.y + (y - 16.0) * k);
+    let rc = |x: f32, y: f32, w: f32, h: f32| {
+        egui::Rect::from_min_size(pt(x, y), Vec2::new(w * k, h * k))
+    };
+    let white = Color32::WHITE;
+    let amber = Color32::from_rgb(255, 201, 77);
+    painter.rect_filled(r, CornerRadius::same(8), Color32::from_rgb(15, 106, 122));
+    for dx in [0.0, 31.0] {
+        for dy in [0.0, 31.0] {
+            painter.rect_filled(
+                rc(44.0 + dx, 100.0 + dy, 25.0, 25.0),
+                CornerRadius::same(1),
+                white,
+            );
+        }
+    }
+    painter.rect_stroke(
+        rc(166.0, 98.0, 50.0, 62.0),
+        CornerRadius::same((20.0 * k).round() as u8),
+        Stroke::new(10.0 * k, white),
+        egui::StrokeKind::Middle,
+    );
+    painter.circle_filled(pt(191.0, 129.0), 8.0 * k, white);
+    let line = Stroke::new(9.0 * k, white);
+    painter.line_segment([pt(106.0, 116.0), pt(146.0, 116.0)], line);
+    painter.add(egui::Shape::line(
+        vec![pt(136.0, 106.0), pt(148.0, 116.0), pt(136.0, 126.0)],
+        line,
+    ));
+    let line = Stroke::new(9.0 * k, amber);
+    painter.line_segment([pt(150.0, 144.0), pt(110.0, 144.0)], line);
+    painter.add(egui::Shape::line(
+        vec![pt(120.0, 134.0), pt(108.0, 144.0), pt(120.0, 154.0)],
+        line,
+    ));
 }
 
 /// Height of the macOS title bar area the content extends under.
@@ -788,14 +832,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(8), p.accent);
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                icon::WINE,
-                FontId::proportional(16.0),
-                Color32::WHITE,
-            );
+            brand_mark(ui.painter(), r);
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.add_space(-1.0);
