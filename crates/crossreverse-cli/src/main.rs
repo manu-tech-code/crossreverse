@@ -751,6 +751,9 @@ impl LaunchArgs {
         };
         Ok(LaunchOptions {
             detach: self.detach,
+            // With a terminal Wine's output is already in front of the user;
+            // without one (scripts, launchers) keep it to explain failures.
+            capture: !std::io::IsTerminal::is_terminal(&std::io::stderr()),
             dll_overrides: self.dll.clone(),
             debug: self.debug.clone().or(preset),
             log_file: self.log.clone(),
@@ -854,7 +857,30 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
             .get("Bottle", "MenuMode")
             .is_some_and(|m| m.eq_ignore_ascii_case("install"));
     let bottle_name = p.bottle.name.clone();
-    let status = launcher.execute(p)?;
+    let app_name = p
+        .argv
+        .get(1)
+        .map(|a| {
+            let a = a.to_string_lossy();
+            a.rsplit(['/', '\\']).next().unwrap_or(&a).to_string()
+        })
+        .unwrap_or_else(|| "The program".into());
+    let detached = p.detach;
+    let report = launcher.execute_reported(p)?;
+    if let Some(msg) = report.failure_message() {
+        // Say why the program did not run, wherever the user can see it.
+        eprintln!("crossreverse: {msg}");
+        if detached {
+            // A launcher app discards our output; an alert is the only way
+            // the user finds out.
+            crossreverse_core::diagnose::show_failure_alert(
+                &app_name,
+                &msg,
+                report.log_file.as_deref(),
+            );
+        }
+    }
+    let status = report.status;
     if sync_after {
         // Programs (installers especially) may have added shortcuts.
         if let Ok(b) = ctx.store.open(Some(&bottle_name)) {
@@ -871,10 +897,11 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
             }
         }
     }
-    Ok(match status.code() {
-        Some(0) => ExitCode::SUCCESS,
-        Some(c) => ExitCode::from(c.clamp(1, 255) as u8),
-        None => ExitCode::from(1),
+    Ok(match status.map(|s| s.code()) {
+        // Still running when a detached launch's watch ended.
+        None | Some(Some(0)) => ExitCode::SUCCESS,
+        Some(Some(c)) => ExitCode::from(c.clamp(1, 255) as u8),
+        Some(None) => ExitCode::from(1),
     })
 }
 
@@ -922,7 +949,7 @@ fn runtime_cmd(ctx: &mut Ctx, c: RuntimeCmd) -> Result<()> {
                         } else {
                             " "
                         };
-                        let mut feats = vec![rt.layout.as_str()];
+                        let mut feats = vec![rt.layout.as_str(), rt.host_arch.as_str()];
                         if rt.has_d3dmetal {
                             feats.push("d3dmetal");
                         }
@@ -1538,7 +1565,9 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                         bottle: Some(b.name.clone()),
                         ..Default::default()
                     };
-                    launch(ctx, &l, p.mode())?;
+                    // A panel's exit status isn't meaningful to scripts; a
+                    // failure is already explained by `launch` itself.
+                    let _ = launch(ctx, &l, p.mode())?;
                 }
             }
         }
@@ -1628,8 +1657,7 @@ fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
         println!("Update feed set to {url}");
         return Ok(());
     }
-    let feed = update::feed_url(&ctx.settings)
-        .context("no update feed available")?;
+    let feed = update::feed_url(&ctx.settings).context("no update feed available")?;
     match update::check(&feed)? {
         None => println!("crossreverse {} is up to date", update::CURRENT_VERSION),
         Some(info) => {

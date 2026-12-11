@@ -92,7 +92,15 @@ pub fn new_log_path(bottle: &Bottle, label: &str) -> Result<PathBuf> {
         .take(40)
         .collect();
     prune(bottle, KEEP_LOGS.saturating_sub(1));
-    Ok(dir.join(format!("{t}-{clean}.log")))
+    // Two launches of one program in the same second must not share a log,
+    // or the second would be diagnosed from the first one's errors.
+    let mut path = dir.join(format!("{t}-{clean}.log"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{t}-{clean}-{n}.log"));
+        n += 1;
+    }
+    Ok(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

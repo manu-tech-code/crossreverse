@@ -10,6 +10,7 @@ use crate::theme::{self, icon, Palette};
 
 enum Msg {
     Line(usize, String),
+    Log(usize, std::path::PathBuf),
     Done(usize, Result<String, String>),
 }
 
@@ -23,6 +24,12 @@ pub struct TaskLog {
 impl TaskLog {
     pub fn line(&self, s: impl Into<String>) {
         let _ = self.tx.send(Msg::Line(self.id, s.into()));
+        self.ctx.request_repaint();
+    }
+
+    /// Records where this job's full output went, so the list can offer it.
+    pub fn set_log(&self, path: std::path::PathBuf) {
+        let _ = self.tx.send(Msg::Log(self.id, path));
         self.ctx.request_repaint();
     }
 
@@ -46,6 +53,7 @@ struct Task {
     id: usize,
     title: String,
     lines: Vec<String>,
+    log: Option<std::path::PathBuf>,
     result: Option<Result<String, String>>,
 }
 
@@ -97,6 +105,7 @@ impl Tasks {
             id,
             title,
             lines: Vec::new(),
+            log: None,
             result: None,
         });
         let log = TaskLog {
@@ -124,6 +133,11 @@ impl Tasks {
                 Msg::Line(id, s) => {
                     if let Some(t) = self.get(id) {
                         t.lines.push(s);
+                    }
+                }
+                Msg::Log(id, path) => {
+                    if let Some(t) = self.get(id) {
+                        t.log = Some(path);
                     }
                 }
                 Msg::Done(id, r) => {
@@ -213,17 +227,33 @@ impl Tasks {
                                 );
                             });
                             if t.result.is_some() && !t.lines.is_empty() {
-                                for l in t.lines.iter().rev().take(4).rev() {
+                                // A failure shows everything it explained;
+                                // a success just its last few lines.
+                                let keep = if t.state() == TaskState::Failed { 14 } else { 4 };
+                                for l in t.lines.iter().rev().take(keep).rev() {
                                     ui.horizontal(|ui| {
                                         ui.add_space(26.0);
-                                        ui.label(
-                                            RichText::new(l)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(p.text_faint),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(l)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.text_faint),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                 }
+                            }
+                            if let (Some(log), true) = (&t.log, t.state() == TaskState::Failed) {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(26.0);
+                                    if ui.small_button("Open log").clicked() {
+                                        let _ = std::process::Command::new("/usr/bin/open")
+                                            .arg(log)
+                                            .spawn();
+                                    }
+                                });
                             }
                         });
                     ui.add_space(2.0);

@@ -17,7 +17,9 @@ case "$1" in
     echo "arch=$WINEARCH" > "$WINEPREFIX/wineboot.txt"
     printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/user.reg" ;;
   winecfg) echo "$3" > "$WINEPREFIX/winver.txt" ;;
-  *) env | sort > "$WINEPREFIX/last-env.txt"; exit "${FAKE_EXIT:-0}" ;;
+  *) env | sort > "$WINEPREFIX/last-env.txt"
+     [ -n "$FAKE_ERR" ] && echo "$FAKE_ERR" >&2
+     exit "${FAKE_EXIT:-0}" ;;
 esac
 "#;
 
@@ -300,6 +302,58 @@ fn helpful_errors() {
     assert!(f
         .err(&["runtime", "add", "bad", bad.to_str().unwrap()])
         .contains("not a usable Wine runtime"));
+}
+
+#[test]
+fn failed_runs_say_why() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    f.ok(&["bottle", "create", "b"]);
+    let run = |err: &str, code: &str| {
+        Command::new(env!("CARGO_BIN_EXE_crossreverse"))
+            .args(["run", "app.exe"])
+            .env("CROSSREVERSE_HOME", f.path().join("home"))
+            .env("CROSSREVERSE_NO_DISCOVERY", "1")
+            .env("HOME", f.path())
+            .env("FAKE_ERR", err)
+            .env("FAKE_EXIT", code)
+            .output()
+            .unwrap()
+    };
+
+    // A named cause, with what to try and where the log is.
+    let out = run(
+        "err:module:import_dll Library MSVCP140.dll (which is needed by app.exe) not found",
+        "1",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        err.contains("did not run") && err.contains("MSVCP140.dll") && err.contains("vcrun2022"),
+        "{err}"
+    );
+    let log = err
+        .lines()
+        .find_map(|l| l.strip_prefix("Log: "))
+        .expect(&err);
+    assert!(Path::new(log).exists());
+
+    // No output at all still produces an explanation.
+    let out = run("", "9");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("exit code 9"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A clean run is silent.
+    let out = run("", "0");
+    assert!(out.status.success() && out.stderr.is_empty());
 }
 
 /// Unicode .lnk with a LinkInfo local base path (MS-SHLLINK).

@@ -46,6 +46,87 @@ impl RuntimeLayout {
     }
 }
 
+/// CPU architecture of the Wine host process (the Mach-O `wineserver`), as
+/// opposed to the Windows code it runs. An `X86_64` host runs under Rosetta
+/// on Apple silicon; an `Arm64` host runs natively, which is faster for
+/// Wine's own work (SEH, syscalls, thread management).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostArch {
+    X86_64,
+    Arm64,
+    /// Fat binary with both slices: macOS picks arm64 on Apple silicon.
+    Universal,
+    /// Not a Mach-O file we could read; treated like x86_64.
+    Unknown,
+}
+
+impl HostArch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostArch::X86_64 => "x86_64",
+            HostArch::Arm64 => "arm64",
+            HostArch::Universal => "universal",
+            HostArch::Unknown => "unknown-arch",
+        }
+    }
+
+    /// Whether the host process is x86_64 code (so Rosetta runs it on Apple silicon).
+    pub fn needs_rosetta(self) -> bool {
+        matches!(self, HostArch::X86_64 | HostArch::Unknown)
+    }
+
+    /// Reads the Mach-O (thin or fat) header of `path`.
+    pub fn of_binary(path: &Path) -> HostArch {
+        use std::io::Read;
+        let mut buf = [0u8; 512];
+        let Ok(n) = fs::File::open(path).and_then(|mut f| f.read(&mut buf)) else {
+            return HostArch::Unknown;
+        };
+        Self::from_header(&buf[..n])
+    }
+
+    fn from_header(h: &[u8]) -> HostArch {
+        const CPU_X86: u32 = 7;
+        const CPU_ARM: u32 = 12;
+        let be = |o: usize| {
+            h.get(o..o + 4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        };
+        let le = |o: usize| {
+            h.get(o..o + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let from_cpu = |t: u32| match t & 0xff {
+            CPU_X86 => Some(HostArch::X86_64),
+            CPU_ARM => Some(HostArch::Arm64),
+            _ => None,
+        };
+        match be(0) {
+            // Thin 64-bit / 32-bit Mach-O, little-endian on disk.
+            Some(0xcffa_edfe) | Some(0xcefa_edfe) => {
+                le(4).and_then(from_cpu).unwrap_or(HostArch::Unknown)
+            }
+            // Fat (0xcafebabe, 20-byte entries) and fat64 (0xcafebabf, 32-byte).
+            Some(magic @ (0xcafe_babe | 0xcafe_babf)) => {
+                let stride = if magic == 0xcafe_babe { 20 } else { 32 };
+                let count = be(4).unwrap_or(0).min(8) as usize;
+                let archs: Vec<HostArch> = (0..count)
+                    .filter_map(|i| be(8 + i * stride).and_then(from_cpu))
+                    .collect();
+                let x86 = archs.contains(&HostArch::X86_64);
+                let arm = archs.contains(&HostArch::Arm64);
+                match (x86, arm) {
+                    (true, true) => HostArch::Universal,
+                    (true, false) => HostArch::X86_64,
+                    (false, true) => HostArch::Arm64,
+                    _ => HostArch::Unknown,
+                }
+            }
+            _ => HostArch::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WineRuntime {
     pub name: String,
@@ -54,6 +135,8 @@ pub struct WineRuntime {
     pub wine: PathBuf,
     pub wineserver: PathBuf,
     pub layout: RuntimeLayout,
+    /// Architecture of the Wine host process (not of the Windows code).
+    pub host_arch: HostArch,
     /// Apple D3DMetal is wired in as the builtin d3d11/d3d12/dxgi.
     pub has_d3dmetal: bool,
     /// Wine's own wined3d-backed d3d11 is the builtin.
@@ -109,11 +192,17 @@ impl WineRuntime {
             || unix.join("d3d12.so").exists();
         let has_wined3d = !has_d3dmetal && unix_has("wined3d.so")
             || !has_d3dmetal && lib.join("x86_64-windows/wined3d.dll").is_file();
+        let wineserver = root.join("bin/wineserver");
+        let host_arch = match HostArch::of_binary(&wineserver) {
+            HostArch::Unknown => HostArch::of_binary(&wine),
+            a => a,
+        };
         Ok(WineRuntime {
             name: name.to_string(),
-            wineserver: root.join("bin/wineserver"),
+            wineserver,
             wine,
             layout,
+            host_arch,
             has_d3dmetal,
             has_wined3d,
             has_vulkan: unix_has("winevulkan.so"),
@@ -167,6 +256,70 @@ impl WineRuntime {
                         .any(|w| w == MODE_EMULATION_OPTION)
                 })
             })
+    }
+
+    /// Name of the Unix-side library directory for this host (`aarch64-unix`
+    /// for an arm64 Wine, else `x86_64-unix`).
+    pub fn unix_dir_name(&self) -> &'static str {
+        let arm = self.root.join("lib/wine/aarch64-unix").is_dir();
+        if arm && !self.host_arch.needs_rosetta() {
+            "aarch64-unix"
+        } else {
+            "x86_64-unix"
+        }
+    }
+
+    /// File name of an x86 emulator module (FEX, Box64, xtajit) shipped in
+    /// `lib/wine`. An arm64 Wine host needs one to run x86 Windows programs.
+    pub fn x86_emulator(&self) -> Option<String> {
+        let lib = self.root.join("lib/wine");
+        fs::read_dir(&lib)
+            .ok()?
+            .flatten()
+            .filter(|d| d.path().is_dir())
+            .flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| {
+                let l = n.to_ascii_lowercase();
+                ["fex", "box64", "xtajit"].iter().any(|k| l.contains(k))
+            })
+    }
+
+    /// Loader app bundles (`lib/wine/aarch64-unix/wine.app`, or `bin/*.app`)
+    /// that arm64 Wine re-executes through; the entitlement is signed onto these.
+    fn loader_apps(&self) -> Vec<PathBuf> {
+        let dirs = [self.bin_dir(), self.root.join("lib/wine/aarch64-unix")];
+        dirs.iter()
+            .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "app"))
+            .collect()
+    }
+
+    /// Whether the loader app carries a provisioning profile. Without one,
+    /// macOS kills a loader signed with the cross-architecture entitlement.
+    pub fn has_provisioning_profile(&self) -> bool {
+        self.loader_apps()
+            .iter()
+            .any(|a| a.join("Contents/embedded.provisionprofile").is_file())
+    }
+
+    /// Whether the loader is signed with Apple's `cross-architecture-support`
+    /// entitlement, which arm64 Wine needs to run Windows ARM64 code on macOS
+    /// (x18 and 4K-page mode). Read with `codesign`; Wine is never run.
+    pub fn has_cross_arch_entitlement(&self) -> bool {
+        let mut targets = vec![self.wine.clone(), self.wineserver.clone()];
+        targets.extend(self.loader_apps());
+        targets.iter().any(|t| {
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["-d", "--entitlements", "-"])
+                .arg(t)
+                .output()
+                .is_ok_and(|o| {
+                    let both = [o.stdout, o.stderr].concat();
+                    String::from_utf8_lossy(&both).contains("cross-architecture-support")
+                })
+        })
     }
 
     /// `wine --version`, if it can be run.
@@ -588,6 +741,30 @@ pub(crate) mod testutil {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    /// Writes a minimal Mach-O header for `arch` ("x86_64", "arm64" or "universal").
+    pub fn write_macho(path: &Path, arch: &str) {
+        const X86: u32 = 0x0100_0007;
+        const ARM: u32 = 0x0100_000c;
+        let mut b = Vec::new();
+        match arch {
+            "x86_64" | "arm64" => {
+                b.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+                let t = if arch == "x86_64" { X86 } else { ARM };
+                b.extend_from_slice(&t.to_le_bytes());
+            }
+            _ => {
+                b.extend_from_slice(&0xcafe_babeu32.to_be_bytes());
+                b.extend_from_slice(&2u32.to_be_bytes());
+                for t in [X86, ARM] {
+                    b.extend_from_slice(&t.to_be_bytes());
+                    b.extend_from_slice(&[0; 16]);
+                }
+            }
+        }
+        fs::write(path, b).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// Builds a fake runtime tree. `bins` are created as executable scripts.
     pub fn fake_runtime(root: &Path, bins: &[&str], unix_libs: &[&str], dirs: &[&str]) {
         fs::create_dir_all(root.join("bin")).unwrap();
@@ -644,6 +821,59 @@ mod tests {
         assert_eq!(rt.layout, RuntimeLayout::Legacy64);
         assert!(rt.has_d3dmetal && !rt.has_wined3d);
         assert!(!rt.supports_win32_prefix());
+    }
+
+    #[test]
+    fn detects_host_arch_from_mach_o_headers() {
+        let t = tempfile::tempdir().unwrap();
+        for (arch, want, rosetta) in [
+            ("x86_64", HostArch::X86_64, true),
+            ("arm64", HostArch::Arm64, false),
+            ("universal", HostArch::Universal, false),
+        ] {
+            let root = t.path().join(arch);
+            fake_runtime(&root, &["wine", "wineserver"], &[], &[]);
+            testutil::write_macho(&root.join("bin/wineserver"), arch);
+            let rt = WineRuntime::detect(arch, &root).unwrap();
+            assert_eq!(rt.host_arch, want, "{arch}");
+            assert_eq!(rt.host_arch.needs_rosetta(), rosetta, "{arch}");
+        }
+        // A shell-script stand-in is not a Mach-O file.
+        let root = t.path().join("script");
+        fake_runtime(&root, &["wine", "wineserver"], &[], &[]);
+        let rt = WineRuntime::detect("script", &root).unwrap();
+        assert_eq!(rt.host_arch, HostArch::Unknown);
+        assert!(rt.host_arch.needs_rosetta());
+        // wineserver unreadable as Mach-O: fall back to the wine loader.
+        testutil::write_macho(&root.join("bin/wine"), "arm64");
+        let rt = WineRuntime::detect("script", &root).unwrap();
+        assert_eq!(rt.host_arch, HostArch::Arm64);
+    }
+
+    #[test]
+    fn finds_x86_emulator_and_arm_unix_dir() {
+        let t = tempfile::tempdir().unwrap();
+        fake_runtime(
+            t.path(),
+            &["wine", "wineserver"],
+            &["ntdll.so"],
+            &["lib/wine/aarch64-unix", "lib/wine/aarch64-windows"],
+        );
+        let rt = WineRuntime::detect("a", t.path()).unwrap();
+        assert_eq!(rt.x86_emulator(), None);
+        assert_eq!(rt.unix_dir_name(), "x86_64-unix");
+        testutil::write_macho(&t.path().join("bin/wineserver"), "arm64");
+        fs::write(t.path().join("lib/wine/aarch64-windows/libarm64ecfex.dll"), b"").unwrap();
+        let rt = WineRuntime::detect("a", t.path()).unwrap();
+        assert_eq!(rt.host_arch, HostArch::Arm64);
+        assert_eq!(rt.x86_emulator().as_deref(), Some("libarm64ecfex.dll"));
+        assert_eq!(rt.unix_dir_name(), "aarch64-unix");
+        assert!(!rt.has_cross_arch_entitlement());
+        assert!(!rt.has_provisioning_profile());
+        let app = t.path().join("lib/wine/aarch64-unix/wine.app/Contents");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("embedded.provisionprofile"), b"").unwrap();
+        assert!(rt.has_provisioning_profile());
     }
 
     #[test]
