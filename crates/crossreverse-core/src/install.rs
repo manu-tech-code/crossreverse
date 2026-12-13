@@ -348,6 +348,11 @@ impl<'a> Installer<'a> {
                     .installed_recipes()
                     .iter()
                     .any(|r| r.eq_ignore_ascii_case(&recipe.id))
+                // Recorded, but its files are gone or never arrived.
+                && recipe
+                    .verify
+                    .as_ref()
+                    .is_none_or(|v| detect::verify(&bottle, v).ok)
             {
                 progress(Progress::Info(format!(
                     "{} is already installed",
@@ -468,7 +473,116 @@ impl<'a> Installer<'a> {
         }
     }
 
+    /// Installs one recipe. If it fails, the bottle gets its previous DLL
+    /// overrides and environment back: a `mscoree=n` left behind without
+    /// .NET would leave the bottle with no .NET at all.
     fn install_one(
+        &self,
+        bottle_name: &str,
+        r: &Recipe,
+        local: Option<&Path>,
+        report: &mut InstallReport,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let before = self.launcher.store.open(Some(bottle_name))?;
+        let previous: Vec<(&str, &String, Option<String>)> = r
+            .dll_overrides
+            .keys()
+            .map(|k| (SECTION_DLL, k))
+            .chain(r.env.keys().map(|k| (SECTION_ENV, k)))
+            .map(|(s, k)| (s, k, before.config.get(s, k).map(str::to_string)))
+            .collect();
+        let result = self.apply_recipe(bottle_name, r, local, report, progress);
+        if result.is_err() && !previous.is_empty() {
+            let _lock = crate::lock::BottleLock::acquire(&before.path)?;
+            let mut b = self.launcher.store.open(Some(bottle_name))?;
+            for (section, key, value) in &previous {
+                match value {
+                    Some(v) => b.config.set(section, key, v),
+                    None => {
+                        b.config.remove(section, key);
+                    }
+                }
+            }
+            b.save()?;
+        }
+        result
+    }
+
+    /// Runs the recipe's installer; returns whether it asked for a restart.
+    fn run_installer(
+        &self,
+        bottle_name: &str,
+        r: &Recipe,
+        spec: &InstallerSpec,
+        file: &Path,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<bool> {
+        let mut reboot_requested = false;
+        let opts = LaunchOptions {
+            extra_env: spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            dll_overrides: spec.dll_overrides.clone(),
+            ..Default::default()
+        };
+        match spec.kind {
+            InstallerKind::Zip => {
+                let dest = desktop::windows_to_unix(
+                    &self.launcher.store.open(Some(bottle_name))?.path,
+                    spec.extract_to.as_deref().expect("validated"),
+                )
+                .ok_or_else(|| Error::Unsupported("extract_to is not on a mapped drive".into()))?;
+                fs::create_dir_all(&dest).at(&dest)?;
+                progress(Progress::Info(format!("Extracting to {}", dest.display())));
+                let out = Command::new("/usr/bin/ditto")
+                    .args(["-x", "-k"])
+                    .arg(file)
+                    .arg(&dest)
+                    .output()
+                    .at("/usr/bin/ditto")?;
+                if !out.status.success() {
+                    return Err(Error::CommandFailed {
+                        command: "ditto -x -k".into(),
+                        status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    });
+                }
+            }
+            kind => {
+                let mode = if kind == InstallerKind::Msi {
+                    let mut args = vec!["/i".to_string(), z_path(file)];
+                    args.extend(spec.args.iter().cloned());
+                    RunMode::Exe {
+                        program: "msiexec".into(),
+                        args,
+                    }
+                } else {
+                    RunMode::Exe {
+                        program: file.to_string_lossy().into_owned(),
+                        args: spec.args.clone(),
+                    }
+                };
+                progress(Progress::Info(format!(
+                    "Running {}",
+                    file.file_name().unwrap_or_default().to_string_lossy()
+                )));
+                let code = self.run(bottle_name, mode, opts)?;
+                if !exit_ok(code, &spec.ok_exit_codes) {
+                    return Err(Error::CommandFailed {
+                        command: format!("{} installer", r.name),
+                        status: exit_status(code),
+                    });
+                }
+                reboot_requested = exit_ok(code, &[3010, 1641]);
+            }
+        }
+        self.wait(bottle_name)?;
+        Ok(reboot_requested)
+    }
+
+    fn apply_recipe(
         &self,
         bottle_name: &str,
         r: &Recipe,
@@ -567,75 +681,19 @@ impl<'a> Installer<'a> {
                 )));
                 self.set_winver(bottle_name, w)?;
             }
-            let opts = LaunchOptions {
-                extra_env: spec
-                    .env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                dll_overrides: spec.dll_overrides.clone(),
-                ..Default::default()
-            };
-            match spec.kind {
-                InstallerKind::Zip => {
-                    let dest = desktop::windows_to_unix(
-                        &bottle.path,
-                        spec.extract_to.as_deref().expect("validated"),
-                    )
-                    .ok_or_else(|| {
-                        Error::Unsupported("extract_to is not on a mapped drive".into())
-                    })?;
-                    fs::create_dir_all(&dest).at(&dest)?;
-                    progress(Progress::Info(format!("Extracting to {}", dest.display())));
-                    let out = Command::new("/usr/bin/ditto")
-                        .args(["-x", "-k"])
-                        .arg(&file)
-                        .arg(&dest)
-                        .output()
-                        .at("/usr/bin/ditto")?;
-                    if !out.status.success() {
-                        return Err(Error::CommandFailed {
-                            command: "ditto -x -k".into(),
-                            status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                        });
-                    }
-                }
-                kind => {
-                    let mode = if kind == InstallerKind::Msi {
-                        let mut args = vec!["/i".to_string(), z_path(&file)];
-                        args.extend(spec.args.iter().cloned());
-                        RunMode::Exe {
-                            program: "msiexec".into(),
-                            args,
-                        }
-                    } else {
-                        RunMode::Exe {
-                            program: file.to_string_lossy().into_owned(),
-                            args: spec.args.clone(),
-                        }
-                    };
-                    progress(Progress::Info(format!(
-                        "Running {}",
-                        file.file_name().unwrap_or_default().to_string_lossy()
-                    )));
-                    let code = self.run(bottle_name, mode, opts)?;
-                    if !spec.ok_exit_codes.contains(&code) {
-                        return Err(Error::CommandFailed {
-                            command: format!("{} installer", r.name),
-                            status: format!("exit code {code}"),
-                        });
-                    }
-                    reboot_requested |= code == 3010 || code == 1641;
-                }
-            }
-            self.wait(bottle_name)?;
+            let ran = self.run_installer(bottle_name, r, spec, &file, progress);
             if spec.winver.is_some() {
                 let back = r
                     .winver
                     .clone()
                     .or_else(|| bottle.windows_version().map(str::to_string))
                     .unwrap_or_else(|| "win10".into());
-                self.set_winver(bottle_name, &back)?;
+                let restored = self.set_winver(bottle_name, &back);
+                // The installer's own error matters more than this one.
+                reboot_requested |= ran?;
+                restored?;
+            } else {
+                reboot_requested |= ran?;
             }
         } else if let Some(id) = r.steam_id.as_deref().filter(|_| r.is_steam_game()) {
             let steam =
@@ -674,10 +732,10 @@ impl<'a> Installer<'a> {
                 },
                 LaunchOptions::default(),
             )?;
-            if !step.ok_exit_codes.contains(&code) {
+            if !exit_ok(code, &step.ok_exit_codes) {
                 return Err(Error::CommandFailed {
                     command: step.program.clone(),
-                    status: format!("exit code {code}"),
+                    status: exit_status(code),
                 });
             }
             self.wait(bottle_name)?;
@@ -750,9 +808,31 @@ impl<'a> Installer<'a> {
     }
 }
 
+/// Whether `code` is one of the Windows exit codes in `ok`. Wine hands Unix
+/// only the low 8 bits (3010 arrives as 194, -9 as 247), so that is what is
+/// compared.
+fn exit_ok(code: i32, ok: &[i32]) -> bool {
+    code >= 0 && ok.iter().any(|c| c & 0xff == code & 0xff)
+}
+
+fn exit_status(code: i32) -> String {
+    format!("exit code {code} (Wine passes on only the low 8 bits)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_codes_match_by_low_byte() {
+        assert!(exit_ok(0, &[0]));
+        assert!(exit_ok(194, &[0, 3010]));
+        assert!(exit_ok(105, &[1641]));
+        assert!(exit_ok(247, &[0, -9]));
+        assert!(!exit_ok(67, &[0, 3010])); // 1603
+        assert!(!exit_ok(194, &[0]));
+        assert!(!exit_ok(-1, &[0, -1])); // killed by a signal
+    }
 
     #[test]
     fn z_paths_and_hashes() {

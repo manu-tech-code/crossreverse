@@ -197,6 +197,7 @@ fn convert_app(app: &Element, warnings: &mut Vec<String>) -> Option<Recipe> {
                 .iter()
                 .map(|f| windows_path(f))
                 .collect(),
+            native_dlls: Vec::new(),
         };
         if !verify.is_empty() {
             r.verify = Some(verify);
