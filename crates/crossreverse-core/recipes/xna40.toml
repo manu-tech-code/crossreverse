@@ -10,3 +10,7 @@ url = "https://download.microsoft.com/download/A/C/2/AC2C903B-E6E8-42C2-9FD7-BEB
 sha256 = "47260420773a20443fb1e38a89b7f39c5237a80a842de598e6c8f7f90a3bbd6d"
 kind = "msi"
 args = ["/qn"]
+ok_exit_codes = [0, 3010]
+
+[verify]
+display_pattern = "Microsoft XNA Framework Redistributable 4.0*"

@@ -22,7 +22,7 @@
 //! sha256 = "…"                       # strongly recommended
 //! kind = "exe"                       # exe | msi | zip
 //! args = ["/S"]
-//! ok_exit_codes = [0, 3010]
+//! ok_exit_codes = [0, 3010]          # compared by low 8 bits under Wine
 //! [[registry]]
 //! when = "post"                      # pre | post
 //! content = '''
@@ -43,6 +43,7 @@
 //! key_pattern = "Example*"
 //! display_pattern = "Example App*"
 //! files = ['C:\Program Files\Example\example.exe']
+//! native_dlls = ['C:\windows\system32\d3dx9_43.dll'] # not Wine's own
 //! ```
 //!
 //! Also: `download_globs`/`cd_globs` (installer auto-detection),
@@ -154,11 +155,19 @@ pub struct VerifySpec {
     /// Windows paths (globs allowed in the file name) that must exist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// DLLs that must have come from the installer: present, and not the
+    /// builtin or placeholder DLL Wine puts in every bottle. Paths under
+    /// `windows\syswow64` are not checked in 32-bit bottles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_dlls: Vec<String>,
 }
 
 impl VerifySpec {
     pub fn is_empty(&self) -> bool {
-        self.key_pattern.is_none() && self.display_pattern.is_none() && self.files.is_empty()
+        self.key_pattern.is_none()
+            && self.display_pattern.is_none()
+            && self.files.is_empty()
+            && self.native_dlls.is_empty()
     }
 }
 
@@ -596,6 +605,25 @@ mod tests {
         let order = c.resolve("dotnet48").unwrap();
         assert_eq!(order.last().unwrap().id, "dotnet48");
         assert!(!c.search("text editor").is_empty() || !c.search("notepad").is_empty());
+    }
+
+    /// The settings behind the fixes for real Wine failures; see each recipe.
+    #[test]
+    fn runtime_recipes_report_success_and_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Catalog::load(t.path());
+        for r in c.resolve("corefonts").unwrap() {
+            if r.id == "corefonts" {
+                continue;
+            }
+            assert!(r.verify.is_some_and(|v| v.files.len() == 1), "{}", r.id);
+        }
+        for id in ["dotnet48", "xna40", "directx9"] {
+            assert!(c.get(id).unwrap().verify.is_some(), "{id}");
+        }
+        let dotnet = c.get("dotnet48").unwrap().installer.as_ref().unwrap();
+        assert_eq!(dotnet.winver.as_deref(), Some("win7"));
+        assert_eq!(c.get("directx9").unwrap().run[0].ok_exit_codes, [0, -9]);
     }
 
     #[test]

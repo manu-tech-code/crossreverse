@@ -17,6 +17,9 @@ args = ["/Q", '/T:C:\windows\temp\directx_jun2010']
 [[run]]
 program = 'C:\windows\temp\directx_jun2010\DXSETUP.exe'
 args = ["/silent"]
+# -9: DXSETUP fails at its Managed DirectX step when .NET cannot load, after
+# installing the native DLLs. [verify] decides whether it worked.
+ok_exit_codes = [0, -9]
 
 [dll_overrides]
 d3dx9_24 = "native,builtin"
@@ -48,4 +51,16 @@ x3daudio1_7 = "native,builtin"
 xaudio2_7 = "native,builtin"
 
 [verify]
-files = ['C:\windows\system32\d3dx9_43.dll']
+# Wine ships stand-ins under these names, so they must be Microsoft's.
+native_dlls = [
+  'C:\windows\system32\d3dx9_43.dll',
+  'C:\windows\system32\d3dcompiler_43.dll',
+  'C:\windows\system32\xinput1_3.dll',
+  'C:\windows\system32\xaudio2_7.dll',
+  'C:\windows\system32\x3daudio1_7.dll',
+  'C:\windows\syswow64\d3dx9_43.dll',
+  'C:\windows\syswow64\d3dcompiler_43.dll',
+  'C:\windows\syswow64\xinput1_3.dll',
+  'C:\windows\syswow64\xaudio2_7.dll',
+  'C:\windows\syswow64\x3daudio1_7.dll',
+]

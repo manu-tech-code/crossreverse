@@ -14,3 +14,8 @@ file_name = "ndp48-x86-x64-allos-enu.exe"
 args = ["/q", "/norestart"]
 dll_overrides = "mscoree=n"
 ok_exit_codes = [0, 3010]
+# On Windows 10 the installer believes 4.8 is built in and installs nothing.
+winver = "win7"
+
+[verify]
+files = ['C:\windows\Microsoft.NET\Framework\v4.0.30319\clr.dll']

@@ -1875,6 +1875,7 @@ fn recipes_cmd(ctx: &mut Ctx, c: RecipesCmd) -> Result<()> {
                 parts.extend(v.key_pattern.iter().map(|k| format!("key {k}")));
                 parts.extend(v.display_pattern.iter().map(|k| format!("name {k}")));
                 parts.extend(v.files.iter().cloned());
+                parts.extend(v.native_dlls.iter().cloned());
                 println!("verifies:  {}", parts.join("; "));
             }
             if r.post_install_reboot {
