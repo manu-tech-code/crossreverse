@@ -42,6 +42,13 @@ pub fn hooks(user_dir: &Path, bottle_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Hook executables stored inside the bottle itself. They travel with an
+/// archive, so a bottle restored from someone else's `.crbottle` can carry
+/// scripts that run on its next create, upgrade, install or delete.
+pub fn bottle_hooks(bottle_dir: &Path) -> Vec<PathBuf> {
+    hooks(Path::new("/nonexistent-user-dir"), bottle_dir)
+}
+
 /// Runs hooks for `event`; failures are returned as messages, never fatal.
 pub fn run(
     user_dir: &Path,

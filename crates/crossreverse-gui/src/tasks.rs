@@ -213,7 +213,7 @@ impl Tasks {
                                 );
                             });
                             if t.result.is_some() && !t.lines.is_empty() {
-                                for l in t.lines.iter().rev().take(4).rev() {
+                                for l in t.lines.iter().rev().take(8).rev() {
                                     ui.horizontal(|ui| {
                                         ui.add_space(26.0);
                                         ui.label(

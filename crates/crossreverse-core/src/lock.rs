@@ -20,6 +20,25 @@ impl BottleLock {
         Self::lock(bottle_dir, libc::LOCK_EX).map(|o| o.expect("blocking lock always succeeds"))
     }
 
+    /// Waits up to `wait` for the lock, then fails with a message that says
+    /// the bottle is busy instead of waiting forever behind a stuck process.
+    pub fn acquire_within(bottle_dir: &Path, wait: std::time::Duration) -> Result<Self> {
+        let began = std::time::Instant::now();
+        loop {
+            if let Some(l) = Self::try_acquire(bottle_dir)? {
+                return Ok(l);
+            }
+            if began.elapsed() >= wait {
+                return Err(crate::error::Error::Unsupported(format!(
+                    "the bottle at {} is busy: another CrossReverse process has been setting it up for over {} seconds. Quit it, or run `crossreverse quit` for this bottle, and try again",
+                    bottle_dir.display(),
+                    wait.as_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     /// Returns `None` if another process holds the lock.
     pub fn try_acquire(bottle_dir: &Path) -> Result<Option<Self>> {
         Self::lock(bottle_dir, libc::LOCK_EX | libc::LOCK_NB)
@@ -66,5 +85,15 @@ mod tests {
         assert!(BottleLock::try_acquire(t.path()).unwrap().is_none());
         drop(first);
         assert!(BottleLock::try_acquire(t.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn waiting_for_a_held_lock_gives_up_with_a_busy_message() {
+        let t = tempfile::tempdir().unwrap();
+        let _held = BottleLock::acquire(t.path()).unwrap();
+        let e = BottleLock::acquire_within(t.path(), std::time::Duration::from_millis(300))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("busy"), "{e}");
     }
 }

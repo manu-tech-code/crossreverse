@@ -12,15 +12,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossreverse_core::bottle::{
     FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES, FLAG_METAL_HUD, SECTION_DLL, SECTION_ENV,
 };
 use crossreverse_core::desktop::{self, MenuEntry};
 use crossreverse_core::detect::{self, FoundInstaller, InstalledApp};
+use crossreverse_core::diagnose;
 use crossreverse_core::doctor::{self, Check, Status};
 use crossreverse_core::install::{InstallRequest, Installer, Progress, Target};
-use crossreverse_core::launcher::cli_executable;
+use crossreverse_core::launcher::{cli_executable, Watched};
 use crossreverse_core::ratings::{self, RatingsFile};
 use crossreverse_core::recipe::Catalog;
 use crossreverse_core::settings::user_dir;
@@ -166,6 +168,45 @@ struct UpdateUi {
     quit: bool,
 }
 
+/// What the Runtimes page shows, worked out once and kept. Hashing the
+/// graphics components, probing every Wine folder and starting a Rosetta
+/// check are far too slow to repeat on each redraw (every scroll tick).
+struct RuntimesCache {
+    /// `App::rt_gen` this was built at; a refresh makes it stale.
+    gen: u64,
+    rosetta: bool,
+    list: Vec<Result<crossreverse_core::runtime::WineRuntime, (String, crossreverse_core::Error)>>,
+    /// Name, folder, chip tone and tooltip of each graphics component.
+    components: Vec<(String, String, Tone, String)>,
+}
+
+impl RuntimesCache {
+    fn build(ctx: &Ctx, gen: u64) -> Self {
+        let components = ctx
+            .runtimes
+            .components()
+            .iter()
+            .map(|c| {
+                let (tone, tip) = match c.verify_manifest() {
+                    Ok(Some(p)) if p.is_empty() => (Tone::Success, "DLL hashes match".to_string()),
+                    Ok(Some(p)) => (
+                        Tone::Warning,
+                        format!("Changed since it was added:\n{}", p.join("\n")),
+                    ),
+                    _ => (Tone::Neutral, "No hash manifest yet".to_string()),
+                };
+                (c.name.clone(), c.root.display().to_string(), tone, tip)
+            })
+            .collect();
+        RuntimesCache {
+            gen,
+            rosetta: doctor::rosetta_available(),
+            list: ctx.runtimes.list(),
+            components,
+        }
+    }
+}
+
 struct App {
     ctx: Ctx,
     upd: Arc<Mutex<UpdateUi>>,
@@ -180,6 +221,9 @@ struct App {
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// `wine --version` per runtime root (spawning Wine is slow).
     versions: HashMap<PathBuf, Option<String>>,
+    rt_cache: Option<RuntimesCache>,
+    /// Bumped by `refresh`, so the Runtimes cache knows it is stale.
+    rt_gen: u64,
     tasks: Tasks,
     activity_open: bool,
     new_bottle: Option<NewBottleForm>,
@@ -276,6 +320,8 @@ impl App {
             menus: HashMap::new(),
             icons: HashMap::new(),
             versions: HashMap::new(),
+            rt_cache: None,
+            rt_gen: 0,
             tasks: Tasks::new(cc.egui_ctx.clone()),
             activity_open: false,
             new_bottle: None,
@@ -372,7 +418,8 @@ impl App {
             });
         }
         if update::auto_check(&app.ctx.settings)
-            && (app.screenshot.is_none() || std::env::var_os("CROSSREVERSE_GUI_UPDATE_CHECK").is_some())
+            && (app.screenshot.is_none()
+                || std::env::var_os("CROSSREVERSE_GUI_UPDATE_CHECK").is_some())
         {
             app.check_for_update();
         }
@@ -385,19 +432,21 @@ impl App {
             return;
         };
         let upd = self.upd.clone();
-        self.spawn("Check for updates", move |_, _| match update::check(&feed) {
-            Ok(None) => Ok(format!(
-                "CrossReverse {} is up to date",
-                update::CURRENT_VERSION
-            )),
-            Ok(Some(i)) => {
-                let msg = format!("version {} is available", i.version);
-                let mut u = upd.lock().unwrap();
-                u.info = Some(i);
-                u.dismissed = false;
-                Ok(msg)
+        self.spawn("Check for updates", move |_, _| {
+            match update::check(&feed) {
+                Ok(None) => Ok(format!(
+                    "CrossReverse {} is up to date",
+                    update::CURRENT_VERSION
+                )),
+                Ok(Some(i)) => {
+                    let msg = format!("version {} is available", i.version);
+                    let mut u = upd.lock().unwrap();
+                    u.info = Some(i);
+                    u.dismissed = false;
+                    Ok(msg)
+                }
+                Err(e) => Err(e.to_string()),
             }
-            Err(e) => Err(e.to_string()),
         });
     }
 
@@ -448,7 +497,8 @@ impl App {
                         info.version
                     )));
                     let sub = if busy {
-                        "Downloading and installing. CrossReverse restarts when it is done.".to_string()
+                        "Downloading and installing. CrossReverse restarts when it is done."
+                            .to_string()
                     } else {
                         match &info.notes {
                             Some(n) if !n.is_empty() => n.clone(),
@@ -539,6 +589,7 @@ impl App {
         if let Ok(c) = Ctx::load() {
             self.ctx = c;
         }
+        self.rt_gen += 1;
         self.catalog = Catalog::load(&self.ctx.settings.user_dir);
         self.ratings = RatingsFile::load(&self.ctx.settings.user_dir);
         self.apps_cache.clear();
@@ -643,7 +694,15 @@ impl App {
                 detach,
                 ..Default::default()
             };
-            if let Some(ch) = debug_preset.as_deref().and_then(logs::channels) {
+            // A launch from the app is always watched for an early quit, and
+            // always keeps a small log so the Logs tab can show what happened.
+            let watch = detach && matches!(mode, RunMode::Exe { .. } | RunMode::Start { .. });
+            // `start` normally hands the program off and exits at once; waiting makes
+            // the watched process last as long as the program does.
+            opts.wait = watch;
+            let preset = debug_preset.as_deref().and_then(logs::channels);
+            let mut log_path = None;
+            if preset.is_some() || watch {
                 let b = c.store.open(Some(&bottle)).map_err(|e| e.to_string())?;
                 let label = match &mode {
                     RunMode::Exe { program, .. } => program.clone(),
@@ -651,9 +710,12 @@ impl App {
                     _ => "session".into(),
                 };
                 let path = logs::new_log_path(&b, &label).map_err(|e| e.to_string())?;
-                log.line(format!("logging to {}", path.display()));
-                opts.debug = Some(ch);
-                opts.log_file = Some(path);
+                if preset.is_some() {
+                    log.line(format!("logging to {}", path.display()));
+                }
+                opts.debug = Some(preset.unwrap_or_else(|| diagnose::WATCH_CHANNELS.into()));
+                opts.log_file = Some(path.clone());
+                log_path = Some(path);
             }
             let p = launcher
                 .prepare(Some(&bottle), mode, &opts)
@@ -673,6 +735,42 @@ impl App {
                     ""
                 }
             ));
+            if watch {
+                let grace = Duration::from_secs(diagnose::WATCH_SECONDS);
+                return match launcher
+                    .execute_watched(p, grace)
+                    .map_err(|e| e.to_string())?
+                {
+                    Watched::Running => Ok("started".into()),
+                    Watched::Exited { status, after } => {
+                        let text = log_path
+                            .as_deref()
+                            .map(diagnose::read_settled)
+                            .unwrap_or_default();
+                        let found = diagnose::diagnose(&text);
+                        let secs = after.as_secs_f32().round() as u32;
+                        if let Some(first) = found.first() {
+                            for l in first.lines() {
+                                log.line(l);
+                            }
+                            if found.len() > 1 {
+                                log.line(format!(
+                                    "{} more problem(s) are listed in the Logs tab.",
+                                    found.len() - 1
+                                ));
+                            }
+                            Err(format!("quit after {secs}s: {}", first.short))
+                        } else if !status.success() {
+                            log.line(
+                                "Nothing in the log explains why. Open the Logs tab to read it.",
+                            );
+                            Err(format!("quit after {secs}s ({status})"))
+                        } else {
+                            Ok(format!("finished after {secs}s"))
+                        }
+                    }
+                };
+            }
             let status = launcher.execute(p).map_err(|e| e.to_string())?;
             if detach {
                 Ok("started".into())
@@ -1439,7 +1537,10 @@ impl App {
                 });
                 let mut remove = false;
                 resp.context_menu(|ui| {
-                    if ui.button(format!("{}  {}", icon::PLAY, tr("Open"))).clicked() {
+                    if ui
+                        .button(format!("{}  {}", icon::PLAY, tr("Open")))
+                        .clicked()
+                    {
                         self.launch(
                             &b.name,
                             RunMode::Start {
@@ -1461,7 +1562,11 @@ impl App {
                     }
                     ui.separator();
                     if ui
-                        .button(format!("{}  {}", icon::MINUS_CIRCLE, tr("Remove from Programs")))
+                        .button(format!(
+                            "{}  {}",
+                            icon::MINUS_CIRCLE,
+                            tr("Remove from Programs")
+                        ))
                         .on_hover_text("Deletes only the shortcut; the program stays where it is")
                         .clicked()
                     {
@@ -2650,11 +2755,15 @@ impl App {
                 }
             },
         );
+        let cache = match self.rt_cache.take() {
+            Some(c) if c.gen == self.rt_gen => c,
+            _ => RuntimesCache::build(&self.ctx, self.rt_gen),
+        };
         egui::ScrollArea::vertical()
             .id_salt("runtimes")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if !doctor::rosetta_available() {
+                if !cache.rosetta {
                     let mut install = false;
                     theme::callout(ui, Tone::Danger, icon::WARNING, |ui| {
                         ui.label(theme::strong("Rosetta 2 is not installed"));
@@ -2673,21 +2782,21 @@ impl App {
 
                 let default = self.ctx.settings.default_runtime().map(str::to_string);
                 theme::section(ui, tr("Wine runtimes"), None, |ui| {
-                    let list = self.ctx.runtimes.list();
+                    let list = &cache.list;
                     if list.is_empty() {
                         theme::muted(
                             ui,
                             "No runtimes yet. Install Wine or the Game Porting Toolkit into /Applications, or add a folder.",
                         );
                     }
-                    for (i, r) in list.into_iter().enumerate() {
+                    for (i, r) in list.iter().enumerate() {
                         if i > 0 {
                             theme::divider(ui);
                         }
                         ui.add_space(4.0);
                         match r {
                             Ok(rt) => {
-                                let version = self.runtime_version(&rt);
+                                let version = self.runtime_version(rt);
                                 let is_default = default.as_deref() == Some(rt.name.as_str());
                                 ui.horizontal(|ui| {
                                     let (r, _) =
@@ -2822,21 +2931,10 @@ impl App {
                         tr("Graphics components"),
                         Some("DXVK, DXMT and a newer MoltenVK. DLL hashes are checked."),
                         |ui| {
-                            let comps = self.ctx.runtimes.components();
-                            for c in &comps {
+                            for (name, root, tone, tip) in &cache.components {
                                 ui.horizontal(|ui| {
-                                    let (tone, tip) = match c.verify_manifest() {
-                                        Ok(Some(p)) if p.is_empty() => {
-                                            (Tone::Success, "DLL hashes match".to_string())
-                                        }
-                                        Ok(Some(p)) => (
-                                            Tone::Warning,
-                                            format!("Changed since it was added:\n{}", p.join("\n")),
-                                        ),
-                                        _ => (Tone::Neutral, "No hash manifest yet".to_string()),
-                                    };
-                                    theme::chip(ui, &c.name, tone).on_hover_text(tip);
-                                    theme::path_label(ui, &c.root.display().to_string());
+                                    theme::chip(ui, name, *tone).on_hover_text(tip);
+                                    theme::path_label(ui, root);
                                 });
                             }
                             ui.horizontal(|ui| {
@@ -3432,14 +3530,9 @@ impl App {
                     .cloned()
                     .ok_or_else(|| "the bottle is gone".to_string())
                     .and_then(|b| {
-                        desktop::add_program(
-                            &b,
-                            Path::new(form.exe.trim()),
-                            &form.name,
-                            &form.args,
-                        )
-                        .map(|_| b)
-                        .map_err(|e| e.to_string())
+                        desktop::add_program(&b, Path::new(form.exe.trim()), &form.name, &form.args)
+                            .map(|_| b)
+                            .map_err(|e| e.to_string())
                     });
                 match added {
                     Ok(b) => {

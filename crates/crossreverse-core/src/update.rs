@@ -82,8 +82,23 @@ pub fn auto_check(settings: &Settings) -> bool {
         .unwrap_or(true)
 }
 
+/// Feeds and archives must come over HTTPS (a `file://` feed is allowed for
+/// local testing); plain HTTP would let anyone on the path swap the feed,
+/// and with it the checksum.
+fn require_secure(url: &str, what: &str) -> Result<()> {
+    let l = url.trim().to_ascii_lowercase();
+    if l.starts_with("https://") || l.starts_with("file://") {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "the update {what} ({url}) is not an https:// address; refusing to use it"
+        )))
+    }
+}
+
 /// Fetches the feed; `Ok(None)` when already up to date.
 pub fn check(feed: &str) -> Result<Option<UpdateInfo>> {
+    require_secure(feed, "feed")?;
     let out = Command::new("/usr/bin/curl")
         .args(["-fsSL", "--connect-timeout", "15", feed])
         .output()
@@ -99,13 +114,66 @@ pub fn check(feed: &str) -> Result<Option<UpdateInfo>> {
     Ok(version_newer(&info.version, CURRENT_VERSION).then_some(info))
 }
 
-/// Downloads the update archive into the cache and returns its path.
+/// Downloads the update archive into the cache and returns its path. The
+/// feed must pin a SHA-256 for the archive: an update runs as this app, so
+/// it is never installed unchecked.
 pub fn download(
     info: &UpdateInfo,
     cache: &Path,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<PathBuf> {
-    Ok(fetch(&info.url, info.sha256.as_deref(), None, cache, progress)?.0)
+    require_secure(&info.url, "download")?;
+    let sha = info
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::Unsupported(
+                "the update feed gives no SHA-256 for this version, so the download cannot be checked; refusing to install it".into(),
+            )
+        })?;
+    Ok(fetch(&info.url, Some(sha), None, cache, progress)?.0)
+}
+
+/// The signing team of an app (`None` when ad hoc signed or unsigned).
+fn team_id(app: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(app)
+        .output()
+        .ok()?;
+    // codesign reports on stderr.
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .find_map(|l| l.strip_prefix("TeamIdentifier="))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t != "not set")
+}
+
+/// Checks that `new_app`'s code signature is intact, and that it was signed
+/// by the same team as the running app when that one has a real identity
+/// (ad hoc builds have no team to compare).
+pub fn verify_signature(new_app: &Path, current: Option<&Path>) -> Result<()> {
+    run(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(new_app),
+        "codesign --verify (new app)",
+    )
+    .map_err(|e| {
+        Error::Unsupported(format!(
+            "the update's code signature is not valid; not installing it ({e})"
+        ))
+    })?;
+    if let Some(team) = current.and_then(team_id) {
+        if team_id(new_app).as_deref() != Some(team.as_str()) {
+            return Err(Error::Unsupported(format!(
+                "the update is not signed by the same developer ({team}) as this app; not installing it"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The `.app` this process runs from, if it is running from one.
@@ -151,7 +219,13 @@ pub fn stage_app(archive: &Path, stage: &Path) -> Result<PathBuf> {
             std::fs::create_dir_all(&mnt).at(&mnt)?;
             run(
                 Command::new("/usr/bin/hdiutil")
-                    .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+                    .args([
+                        "attach",
+                        "-nobrowse",
+                        "-readonly",
+                        "-noautoopen",
+                        "-mountpoint",
+                    ])
                     .arg(&mnt)
                     .arg(archive),
                 "hdiutil attach",
@@ -264,6 +338,13 @@ pub fn install(archive: &Path, progress: &mut dyn FnMut(Progress)) -> Result<()>
             e => e,
         }
     })?;
+    progress(Progress::Step(
+        "Checking the new version's signature".into(),
+    ));
+    if let Err(e) = verify_signature(&new_app, Some(&app)) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
     progress(Progress::Step("Restarting into the new version".into()));
     apply(&new_app, &app, std::process::id(), "/usr/bin/open")
 }
@@ -309,7 +390,15 @@ mod tests {
         );
         let dmg = t.path().join("u.dmg");
         let made = Command::new("/usr/bin/hdiutil")
-            .args(["create", "-quiet", "-volname", "CR", "-format", "UDZO", "-srcfolder"])
+            .args([
+                "create",
+                "-quiet",
+                "-volname",
+                "CR",
+                "-format",
+                "UDZO",
+                "-srcfolder",
+            ])
             .arg(&src)
             .arg(&dmg)
             .status()
@@ -353,7 +442,9 @@ mod tests {
         done.wait().unwrap();
         apply(&new, &cur, pid, "/usr/bin/true").unwrap();
         for _ in 0..50 {
-            if std::fs::read_to_string(cur.join("Contents/MacOS/crossreverse")).ok().as_deref()
+            if std::fs::read_to_string(cur.join("Contents/MacOS/crossreverse"))
+                .ok()
+                .as_deref()
                 == Some("new")
                 && !stage.exists()
             {
@@ -383,6 +474,37 @@ mod tests {
             std::fs::read_to_string(cur.join("Contents/MacOS/crossreverse")).unwrap(),
             "old"
         );
+    }
+
+    #[test]
+    fn download_needs_a_checksum_and_https() {
+        let t = tempfile::tempdir().unwrap();
+        let mut info = UpdateInfo {
+            version: "9.9.9".into(),
+            url: "https://example.invalid/x.dmg".into(),
+            sha256: None,
+            notes: None,
+        };
+        let e = download(&info, t.path(), &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no SHA-256"), "{e}");
+        info.sha256 = Some("  ".into());
+        assert!(download(&info, t.path(), &mut |_| {}).is_err());
+        info.sha256 = Some("00".into());
+        info.url = "http://example.invalid/x.dmg".into();
+        let e = download(&info, t.path(), &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not an https"), "{e}");
+        assert!(check("http://example.invalid/latest.json").is_err());
+    }
+
+    #[test]
+    fn an_unsigned_app_fails_signature_verification() {
+        let t = tempfile::tempdir().unwrap();
+        let app = fake_app(t.path(), "x");
+        assert!(verify_signature(&app, None).is_err());
     }
 
     #[test]

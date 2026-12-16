@@ -751,6 +751,7 @@ impl LaunchArgs {
         };
         Ok(LaunchOptions {
             detach: self.detach,
+            wait: false,
             dll_overrides: self.dll.clone(),
             debug: self.debug.clone().or(preset),
             log_file: self.log.clone(),
@@ -774,6 +775,11 @@ enum ModeKind {
 }
 
 fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
+    launch_code(ctx, l, mode).map(ExitCode::from)
+}
+
+/// Runs a launch and returns the program's exit code (0 for success).
+fn launch_code(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<u8> {
     let mode_kind = match mode {
         RunMode::Exe { .. } | RunMode::Start { .. } => ModeKind::Wine,
         _ => ModeKind::Other,
@@ -845,7 +851,7 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
             .map(|a| shell_quote(&a.to_string_lossy()))
             .collect();
         println!("command:  {}", argv.join(" "));
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
     let sync_after = !l.detach
         && matches!(mode_kind, ModeKind::Wine)
@@ -872,9 +878,9 @@ fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
         }
     }
     Ok(match status.code() {
-        Some(0) => ExitCode::SUCCESS,
-        Some(c) => ExitCode::from(c.clamp(1, 255) as u8),
-        None => ExitCode::from(1),
+        Some(0) => 0,
+        Some(c) => c.clamp(1, 255) as u8,
+        None => 1,
     })
 }
 
@@ -1329,6 +1335,16 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
         BottleCmd::Restore { file, name } => {
             let b = ctx.store.restore(&file, name.as_deref())?;
             println!("Restored bottle '{}' at {}", b.name, b.path.display());
+            let hooks = crossreverse_core::hooks::bottle_hooks(&b.path);
+            if !hooks.is_empty() {
+                eprintln!(
+                    "warning: this archive contains {} hook script(s) that will run on this bottle's next upgrade, install or delete. Review them, and delete any you don't trust:",
+                    hooks.len()
+                );
+                for h in hooks {
+                    eprintln!("  {}", h.display());
+                }
+            }
         }
         BottleCmd::Copy { from, to } => {
             let b = ctx.store.copy(&from, &to)?;
@@ -1538,7 +1554,10 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                         bottle: Some(b.name.clone()),
                         ..Default::default()
                     };
-                    launch(ctx, &l, p.mode())?;
+                    let code = launch_code(ctx, &l, p.mode())?;
+                    if code != 0 {
+                        anyhow::bail!("control panel '{id}' exited with status {code}");
+                    }
                 }
             }
         }
@@ -1628,8 +1647,7 @@ fn update_cmd(ctx: &mut Ctx, c: UpdateCmd) -> Result<()> {
         println!("Update feed set to {url}");
         return Ok(());
     }
-    let feed = update::feed_url(&ctx.settings)
-        .context("no update feed available")?;
+    let feed = update::feed_url(&ctx.settings).context("no update feed available")?;
     match update::check(&feed)? {
         None => println!("crossreverse {} is up to date", update::CURRENT_VERSION),
         Some(info) => {

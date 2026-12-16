@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bottle::{
     Bottle, WineArch, BOTTLE_MARKER, FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES,
@@ -64,12 +64,25 @@ pub struct LaunchOptions {
     /// Start in its own process group and return without waiting
     /// (used by launcher apps so the applet can quit).
     pub detach: bool,
+    /// For `RunMode::Start`: have `start` wait for the program, so the
+    /// process we watch lasts as long as the program does instead of
+    /// handing off and exiting at once.
+    pub wait: bool,
 }
 
 /// Default `WINEDEBUG` when a log file is requested; matches the channels
 /// CrossOver enables for its "debug log" option.
 pub const LOG_DEBUG_CHANNELS: &str =
     "+timestamp,+pid,+seh,+unwind,+process,+module,+loaddll,+threadname";
+
+/// What a watched launch did within its grace period.
+#[derive(Debug)]
+pub enum Watched {
+    /// Still running when the watch ended.
+    Running,
+    /// Quit `after` this long, with this status.
+    Exited { status: ExitStatus, after: Duration },
+}
 
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
@@ -407,7 +420,7 @@ impl<'a> Launcher<'a> {
         }
         env_remove.retain(|k| !env.contains_key(k));
 
-        let argv = build_argv(&runtime, &mode);
+        let argv = build_argv(&runtime, &mode, opts.wait);
         let needs_upgrade =
             !opts.no_upgrade && bottle.runtime_stamp() != Some(runtime.stamp().as_str());
         let template_steps = if opts.no_upgrade || !mode.runs_wine() || bottle.is_managed() {
@@ -562,11 +575,11 @@ impl<'a> Launcher<'a> {
         Ok(resync)
     }
 
-    /// Runs a prepared launch and waits for it.
-    pub fn execute(&self, mut p: PreparedLaunch) -> Result<ExitStatus> {
+    /// Everything up to and including starting the process.
+    fn start(&self, mut p: PreparedLaunch) -> Result<std::process::Child> {
         let mut resync = false;
         {
-            let _lock = BottleLock::acquire(&p.bottle.path)?;
+            let _lock = BottleLock::acquire_within(&p.bottle.path, LOCK_WAIT)?;
             p.bottle.reload()?;
             let mut dirty = false;
             if p.needs_upgrade {
@@ -669,12 +682,46 @@ impl<'a> Launcher<'a> {
                 log_hook_problems(&p.bottle, vec![format!("launcher resync failed: {e}")]);
             }
         }
-        let mut child = spawn(&p)?;
-        if p.detach {
+        spawn(&p)
+    }
+
+    /// Runs a prepared launch and waits for it.
+    pub fn execute(&self, p: PreparedLaunch) -> Result<ExitStatus> {
+        let detach = p.detach;
+        let program = p.argv[0].clone();
+        let mut child = self.start(p)?;
+        if detach {
             // Exit status is unknown; report success once started.
             return Ok(std::os::unix::process::ExitStatusExt::from_raw(0));
         }
-        child.wait().at(&p.argv[0])
+        child.wait().at(&program)
+    }
+
+    /// Starts a launch in its own process group and watches it for `grace`.
+    /// Reports whether it quit that early, and with what status, so the
+    /// caller can explain why; a program still running after `grace` is left
+    /// to run.
+    pub fn execute_watched(&self, p: PreparedLaunch, grace: Duration) -> Result<Watched> {
+        let program = p.argv[0].clone();
+        let mut child = self.start(p)?;
+        let began = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().at(&program)? {
+                return Ok(Watched::Exited {
+                    status,
+                    after: began.elapsed(),
+                });
+            }
+            if began.elapsed() >= grace {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Reap it when it ends, so it doesn't linger as a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(Watched::Running)
     }
 
     /// Creates and initialises a bottle from `template` (CrossOver:
@@ -796,6 +843,7 @@ impl<'a> Launcher<'a> {
                 program: "winecfg".into(),
                 args: vec!["-v".into(), template.windows_version.into()],
             },
+            false,
         );
         run_checked(&p, "winecfg -v")?;
         wait_wineserver(&p)?;
@@ -825,7 +873,7 @@ fn log_hook_problems(bottle: &Bottle, problems: Vec<String>) {
     }
 }
 
-fn build_argv(rt: &WineRuntime, mode: &RunMode) -> Vec<OsString> {
+fn build_argv(rt: &WineRuntime, mode: &RunMode, wait: bool) -> Vec<OsString> {
     let mut v: Vec<OsString> = Vec::new();
     match mode {
         RunMode::Exe { program, args } => {
@@ -836,6 +884,9 @@ fn build_argv(rt: &WineRuntime, mode: &RunMode) -> Vec<OsString> {
         RunMode::Start { document } => {
             v.push(rt.wine.clone().into());
             v.push("start".into());
+            if wait {
+                v.push("/wait".into());
+            }
             if Path::new(document).exists() {
                 v.push("/unix".into());
             }
@@ -931,8 +982,50 @@ fn spawn(p: &PreparedLaunch) -> Result<std::process::Child> {
     c.spawn().at(&p.argv[0])
 }
 
+/// Longest a setup step (`wineboot`, `reg add`, `winecfg`) may take while the
+/// bottle lock is held. Past this the step is killed, so one stuck Wine
+/// process cannot freeze every later launch of the bottle.
+const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait for the wineserver to exit and flush the registry.
+const WINESERVER_FLUSH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// How long a launch waits for another process to finish setting the bottle
+/// up before it reports the bottle as busy.
+const LOCK_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Waits for `child` for at most `limit`; kills it and returns `None` when
+/// it runs longer.
+fn wait_limited(
+    child: &mut std::process::Child,
+    limit: Duration,
+    program: &OsString,
+) -> Result<Option<ExitStatus>> {
+    let began = Instant::now();
+    loop {
+        if let Some(s) = child.try_wait().at(program)? {
+            return Ok(Some(s));
+        }
+        if began.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
-    let status = spawn(p)?.wait().at(&p.argv[0])?;
+    let mut child = spawn(p)?;
+    let Some(status) = wait_limited(&mut child, SETUP_STEP_TIMEOUT, &p.argv[0])? else {
+        return Err(Error::CommandFailed {
+            command: what.to_string(),
+            status: format!(
+                "timed out after {} minutes and was stopped",
+                SETUP_STEP_TIMEOUT.as_secs() / 60
+            ),
+        });
+    };
     if status.success() {
         Ok(())
     } else {
@@ -944,6 +1037,9 @@ fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
 }
 
 /// Waits for the bottle's wineserver to exit so the registry is flushed.
+/// Gives up quietly after [`WINESERVER_FLUSH_TIMEOUT`]: the wait only makes
+/// sure files are written, and a program still running in the bottle keeps
+/// the wineserver alive on purpose.
 fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
     let mut w = p.clone();
     w.argv = build_argv(
@@ -951,8 +1047,16 @@ fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
         &RunMode::Wineserver {
             args: vec!["-w".into()],
         },
+        false,
     );
-    run_checked(&w, "wineserver -w")
+    let mut child = spawn(&w)?;
+    match wait_limited(&mut child, WINESERVER_FLUSH_TIMEOUT, &w.argv[0])? {
+        Some(s) if !s.success() => Err(Error::CommandFailed {
+            command: "wineserver -w".into(),
+            status: s.to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Parses `a,b=n,b;c=d` style `WINEDLLOVERRIDES` into `(dll, mode)` pairs.

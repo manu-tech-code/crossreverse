@@ -320,7 +320,10 @@ pub fn suggest_program_name(exe: &Path) -> String {
         .iter()
         .map(|c| c.to_string_lossy().into_owned())
         .collect();
-    if let Some(i) = parts.iter().rposition(|c| c.eq_ignore_ascii_case("Binaries")) {
+    if let Some(i) = parts
+        .iter()
+        .rposition(|c| c.eq_ignore_ascii_case("Binaries"))
+    {
         // <Game>/<Project>/Binaries/Win64/x.exe: prefer <Game> when the
         // project folder is a short code name.
         if i >= 2 {
@@ -355,7 +358,10 @@ pub fn suggest_program_name(exe: &Path) -> String {
 /// shortcuts. Returns the shortcut's path; an existing one is replaced.
 pub fn add_program(bottle: &Bottle, exe: &Path, name: &str, args: &str) -> Result<PathBuf> {
     if !exe.is_file() {
-        return Err(Error::Unsupported(format!("{} is not a file", exe.display())));
+        return Err(Error::Unsupported(format!(
+            "{} is not a file",
+            exe.display()
+        )));
     }
     if name.trim().is_empty() {
         return Err(Error::Unsupported("the program needs a name".into()));
@@ -965,7 +971,10 @@ mod tests {
             fs::canonicalize(&game).unwrap()
         );
         let sek = entries.iter().find(|e| e.name == "Sekiro").unwrap();
-        assert!(sek.target.as_deref().unwrap().starts_with("Z:\\"), "{sek:?}");
+        assert!(
+            sek.target.as_deref().unwrap().starts_with("Z:\\"),
+            "{sek:?}"
+        );
     }
 
     #[test]

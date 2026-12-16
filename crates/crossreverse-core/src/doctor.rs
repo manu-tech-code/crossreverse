@@ -512,8 +512,8 @@ mod tests {
         assert!(checks
             .iter()
             .any(|c| c.name == "runtime gone" && c.status == Status::Fail));
-        assert!(checks
-            .iter()
-            .any(|c| c.name == "D3DMetal" && c.status == Status::Ok && c.detail.contains("not installed")));
+        assert!(checks.iter().any(|c| c.name == "D3DMetal"
+            && c.status == Status::Ok
+            && c.detail.contains("not installed")));
     }
 }
