@@ -71,6 +71,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([980.0, 640.0])
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
+            // The window keys are drawn in the header (chrome.rs).
+            .with_titlebar_buttons_shown(false)
             .with_title_shown(false)
             .with_drag_and_drop(true),
         ..Default::default()
