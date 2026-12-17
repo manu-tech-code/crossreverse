@@ -9,6 +9,7 @@ mod i18n;
 mod library;
 mod tasks;
 mod theme;
+mod yard;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -94,7 +95,7 @@ fn brand_mark(painter: &egui::Painter, r: egui::Rect) {
     painter.rect_filled(
         r,
         CornerRadius::same((50.0 * k).round() as u8),
-        Color32::from_rgb(8, 47, 58),
+        Color32::from_rgb(40, 93, 143),
     );
     for dx in [0.0, 31.0] {
         for dy in [0.0, 31.0] {
@@ -898,44 +899,30 @@ impl App {
             self.bottle_open = false;
             return;
         };
-        let is_default = self.default_bottle.as_deref() == Some(b.name.as_str());
-        let rt_name = b
-            .runtime_name()
-            .or(self.ctx.settings.default_runtime())
-            .unwrap_or("none")
-            .to_string();
-        let bits = if b.arch() == crossreverse_core::WineArch::Win64 {
-            "64-bit"
-        } else {
-            "32-bit"
-        };
-        let summary = format!(
-            "{} · {} · {}",
-            pretty_winver(b.windows_version().unwrap_or("")),
-            bits,
-            rt_name
-        );
-
         egui::ScrollArea::vertical()
             .id_salt("bottle-view")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Library › Steam
+                let p = Palette::of(ui);
                 ui.horizontal(|ui| {
-                    ui.label(theme::title(&b.name));
-                    if is_default {
-                        theme::default_badge(ui, tr("Default"));
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::link_button(ui, tr("Library"), p.text_muted).clicked() {
+                        self.go_library();
                     }
-                    if b.is_managed() {
-                        theme::chip(ui, tr("Shared"), Tone::Warning);
-                    }
-                    ui.add_space(4.0);
-                    theme::hint(ui, summary);
+                    ui.label(RichText::new(icon::CARET_RIGHT).size(14.0).color(p.text_muted));
+                    ui.label(theme::weighted(&b.name, 16.0, 700.0));
                 });
+                ui.add_space(6.0);
+                if let Some(card) = self.cards().into_iter().find(|c| c.name == b.name) {
+                    self.container(ui, &card, true);
+                }
                 let desc = b.description().filter(|d| *d != b.name).unwrap_or("");
                 if !desc.is_empty() {
+                    ui.add_space(6.0);
                     theme::muted(ui, desc);
                 }
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 if b.is_managed() {
                     theme::callout(ui, Tone::Warning, icon::INFO, |ui| {
                         ui.label(
@@ -965,8 +952,7 @@ impl App {
                 }
                 ui.add_space(14.0);
                 self.bottle_actions(ui, &b);
-                // Room for the floating navigation bar.
-                ui.add_space(100.0);
+                ui.add_space(16.0);
             });
     }
 
@@ -1294,7 +1280,7 @@ impl App {
                             .paint_at(ui, r);
                     }
                     None => {
-                        ui.painter().rect_filled(r, CornerRadius::same(12), p.field);
+                        ui.painter().rect_filled(r, CornerRadius::same(4), p.field);
                         ui.painter().text(
                             r.center(),
                             Align2::CENTER_CENTER,
@@ -1394,7 +1380,7 @@ impl App {
                 let resp = theme::tile(ui, Vec2::new(132.0, 124.0), &panel.name, |ui, r| {
                     let r = egui::Rect::from_center_size(r.center(), Vec2::splat(46.0));
                     ui.painter()
-                        .rect_filled(r, CornerRadius::same(12), p.accent_soft);
+                        .rect_filled(r, CornerRadius::same(4), p.accent_soft);
                     ui.painter().text(
                         r.center(),
                         Align2::CENTER_CENTER,
@@ -1563,7 +1549,7 @@ impl App {
             14.0,
             18.0,
             0.0,
-            |_, r| theme::round_rect_shape(r, 24, p.surface, Stroke::NONE),
+            |_, r| theme::round_rect_shape(r, 4, p.surface, Stroke::new(1.0, p.border)),
             |i, ui| {
                 if i == 0 {
                     theme::section_body(
@@ -2042,29 +2028,69 @@ impl App {
         } else {
             1
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for (n, label) in [
+        {
+            // A ruled stepper: done steps solid ink, the next dashed.
+            let steps = [
                 (1, tr("Choose an app")),
                 (2, tr("Destination")),
                 (3, tr("Install")),
-            ] {
-                let g = theme::galley(ui, &format!("{n}  {label}"), 14.0, 700.0);
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(g.size().x + 32.0, 34.0), Sense::hover());
-                let on = n == step;
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::same(17),
-                    if on { p.accent } else { p.accent_soft },
-                );
+            ];
+            let (row, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+            let gs: Vec<_> = steps
+                .iter()
+                .map(|(n, l)| (*n, theme::galley(ui, l, 14.0, 700.0)))
+                .collect();
+            let item_w: Vec<f32> = gs.iter().map(|(_, g)| 28.0 + 10.0 + g.size().x).collect();
+            let gap = ((row.width() - item_w.iter().sum::<f32>()) / 2.0).max(24.0);
+            let mut x = row.left();
+            let mut ends = Vec::new();
+            for ((n, g), w) in gs.iter().zip(&item_w) {
+                let c = egui::pos2(x + 14.0, row.center().y);
+                let (fill, edge, fg) = if *n < step {
+                    (p.accent, p.accent, p.on_accent)
+                } else if *n == step {
+                    (p.yellow, p.text, p.on_yellow)
+                } else {
+                    (p.surface, p.border_strong, p.text_muted)
+                };
+                ui.painter().circle(c, 13.0, fill, Stroke::new(2.0, edge));
+                if *n < step {
+                    ui.painter().text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        icon::CHECK,
+                        FontId::proportional(16.0),
+                        fg,
+                    );
+                } else {
+                    let ng = theme::galley(ui, &n.to_string(), 14.0, 700.0);
+                    ui.painter().galley(c - ng.size() / 2.0, ng.clone(), fg);
+                }
                 ui.painter().galley(
-                    r.center() - g.size() / 2.0,
-                    g,
-                    if on { p.on_accent } else { p.text },
+                    egui::pos2(c.x + 24.0, row.center().y - g.size().y / 2.0),
+                    g.clone(),
+                    if *n <= step { p.text } else { p.text_muted },
                 );
+                ends.push((x, x + w));
+                x += w + gap;
             }
-        });
+            for (i, pair) in ends.windows(2).enumerate() {
+                let (y, a, b) = (row.center().y, pair[0].1 + 14.0, pair[1].0 - 14.0);
+                if (i + 1) < step as usize {
+                    ui.painter().hline(a..=b, y, Stroke::new(3.0, p.text));
+                } else {
+                    for seg in egui::Shape::dashed_line(
+                        &[egui::pos2(a, y), egui::pos2(b, y)],
+                        Stroke::new(3.0, p.border_strong),
+                        8.0,
+                        5.0,
+                    ) {
+                        ui.painter().add(seg);
+                    }
+                }
+            }
+        }
         ui.add_space(14.0);
 
         // Third of the way: the app list, the app, the destination.
@@ -2105,9 +2131,9 @@ impl App {
                 &[(false, tr("All Apps")), (true, tr("Featured"))],
             );
             ui.scope(|ui| {
-                ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(23);
-                ui.visuals_mut().widgets.hovered.corner_radius = CornerRadius::same(23);
-                ui.visuals_mut().widgets.active.corner_radius = CornerRadius::same(23);
+                ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(4);
+                ui.visuals_mut().widgets.hovered.corner_radius = CornerRadius::same(4);
+                ui.visuals_mut().widgets.active.corner_radius = CornerRadius::same(4);
                 ui.visuals_mut().selection.stroke = Stroke::new(1.0, p.accent);
                 theme::text_field(
                     ui,
@@ -2158,7 +2184,7 @@ impl App {
                         if !self.found.is_empty() {
                             Frame::new()
                                 .fill(p.found_bg)
-                                .corner_radius(CornerRadius::same(26))
+                                .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::same(20))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -2393,10 +2419,11 @@ impl App {
         blocked: bool,
     ) {
         let p = Palette::of(ui);
-        let white = Color32::WHITE;
+        let white = p.text;
         Frame::new()
-            .fill(p.navy)
-            .corner_radius(CornerRadius::same(24))
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2406,7 +2433,7 @@ impl App {
                     ui,
                     &mut self.install.new_bottle,
                     &[(true, tr("New bottle")), (false, tr("Existing bottle"))],
-                    true,
+                    false,
                 );
                 ui.add_space(4.0);
                 if self.install.new_bottle {
@@ -2447,8 +2474,7 @@ impl App {
                         let g = theme::galley(ui, "Choose File…", 13.0, 700.0);
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(g.size().x, 22.0), Sense::click());
-                        ui.painter()
-                            .galley(r.center() - g.size() / 2.0, g, p.yellow);
+                        ui.painter().galley(r.center() - g.size() / 2.0, g, p.link);
                         if resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -2476,7 +2502,13 @@ impl App {
                     && (!blocked || self.force_ok);
                 let go = ui
                     .add_enabled_ui(ready, |ui| {
-                        theme::button_full(ui, Kind::Yellow, None, tr("Install"), 48.0)
+                        theme::button_full(
+                            ui,
+                            Kind::Primary,
+                            Some(icon::DOWNLOAD_SIMPLE),
+                            tr("Install"),
+                            48.0,
+                        )
                     })
                     .inner
                     .clicked();
@@ -2792,7 +2824,7 @@ impl App {
                     14.0,
                     18.0,
                     0.0,
-                    |_, r| theme::round_rect_shape(r, 24, p.surface, Stroke::NONE),
+                    |_, r| theme::round_rect_shape(r, 4, p.surface, Stroke::new(1.0, p.border)),
                     |i, ui| {
                     if i == 0 {
                     theme::section_body(
@@ -2906,8 +2938,7 @@ impl App {
                 }
                     },
                 );
-                // Room for the floating navigation bar.
-                ui.add_space(100.0);
+                ui.add_space(16.0);
             });
     }
 
@@ -2921,7 +2952,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let colw = (ui.available_width() - 14.0) / 2.0;
-                let card = |_: usize, r: egui::Rect| theme::round_rect_shape(r, 24, p.surface, Stroke::NONE);
+                let card = |_: usize, r: egui::Rect| theme::round_rect_shape(r, 4, p.surface, Stroke::new(1.0, p.border));
                 theme::equal_columns(ui, &[colw, colw], 14.0, 20.0, 0.0, card, |i, ui| {
                     if i == 0 {
                         ui.label(theme::weighted(tr("Language"), 14.0, 700.0));
@@ -3201,8 +3232,7 @@ impl App {
                     },
                 );
                 }
-                // Room for the floating navigation bar.
-                ui.add_space(100.0);
+                ui.add_space(16.0);
             });
     }
 
@@ -3226,7 +3256,7 @@ impl App {
                 .default_runtime()
                 .unwrap_or("none")
                 .to_string();
-            let m = modal(ctx, "new-bottle", |ui| {
+            let m = modal_wide(ctx, "new-bottle", 640.0, |ui| {
                 dialog_title(
                     ui,
                     icon::PLUS,
@@ -3234,7 +3264,7 @@ impl App {
                     "A fresh, self-contained Windows environment.",
                 );
                 theme::form_row(ui, "Name", None, |ui| {
-                    theme::text_field(ui, &mut form.name, "My Windows Apps", 260.0).request_focus();
+                    theme::text_field(ui, &mut form.name, "My Windows Apps", 400.0).request_focus();
                 });
                 theme::form_row(ui, "Windows", None, |ui| {
                     let cur = template::TEMPLATES
@@ -3243,7 +3273,7 @@ impl App {
                         .map(|t| t.description.to_string())
                         .unwrap_or(form.template.clone());
                     egui::ComboBox::from_id_salt("nb-template")
-                        .width(260.0)
+                        .width(400.0)
                         .selected_text(cur)
                         .show_ui(ui, |ui| {
                             for t in template::TEMPLATES {
@@ -3257,7 +3287,7 @@ impl App {
                 });
                 theme::form_row(ui, "Runtime", None, |ui| {
                     egui::ComboBox::from_id_salt("nb-runtime")
-                        .width(260.0)
+                        .width(400.0)
                         .selected_text(if form.runtime.is_empty() {
                             format!("Default ({default_rt})")
                         } else {
@@ -3275,7 +3305,7 @@ impl App {
                         });
                 });
                 theme::form_row(ui, "Description", Some("Optional"), |ui| {
-                    theme::text_field(ui, &mut form.description, "", 260.0);
+                    theme::text_field(ui, &mut form.description, "", 400.0);
                 });
                 // The packages get the dialog's full width, in two columns.
                 ui.add_space(6.0);
@@ -3307,16 +3337,29 @@ impl App {
                             .show(ui, |ui| {
                                 for (i, o) in base::OPTIONS.iter().enumerate() {
                                     let mut on = form.options.contains(o.id);
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut on, o.label).on_hover_text(o.hint);
-                                        if base::option_downloaded(
-                                            &self.ctx.settings,
-                                            &self.catalog,
-                                            arch,
-                                            o.id,
-                                        ) {
-                                            theme::muted(ui, "· downloaded");
-                                        }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.spacing_mut().interact_size.y = 24.0;
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut on, theme::strong(o.label));
+                                            if base::option_downloaded(
+                                                &self.ctx.settings,
+                                                &self.catalog,
+                                                arch,
+                                                o.id,
+                                            ) {
+                                                theme::muted(ui, "· downloaded");
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(26.0);
+                                            ui.label(
+                                                RichText::new(o.hint)
+                                                    .size(12.0)
+                                                    .color(Palette::of(ui).text_muted),
+                                            );
+                                        });
+                                        ui.add_space(2.0);
                                     });
                                     if on {
                                         form.options.insert(o.id.to_string());
@@ -3630,7 +3673,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     ui.painter().rect_filled(
                         r,
-                        CornerRadius::same(10),
+                        CornerRadius::same(3),
                         p.danger.gamma_multiply(0.15),
                     );
                     ui.painter().text(
@@ -3896,6 +3939,16 @@ fn modal<R>(
     id: &str,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> egui::ModalResponse<R> {
+    modal_wide(ctx, id, theme::LABEL_WIDTH + 300.0, add)
+}
+
+/// `modal` at a given content width.
+fn modal_wide<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
     let style = ctx.global_style();
     let p = if ctx.theme() == egui::Theme::Dark {
         theme::DARK
@@ -3908,12 +3961,12 @@ fn modal<R>(
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(24))
+                .corner_radius(CornerRadius::same(6))
                 .shadow(style.visuals.window_shadow)
                 .inner_margin(Margin::same(24)),
         )
         .show(ctx, |ui| {
-            ui.set_width(theme::LABEL_WIDTH + 300.0);
+            ui.set_width(width);
             add(ui)
         })
 }
@@ -3922,17 +3975,16 @@ fn dialog_title(ui: &mut Ui, glyph: &str, heading: &str, subtitle: &str) {
     let p = Palette::of(ui);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-        ui.painter()
-            .rect_filled(r, CornerRadius::same(10), p.accent_soft);
+        ui.painter().rect_filled(r, CornerRadius::same(4), p.yellow);
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(20.0),
-            p.accent,
+            FontId::proportional(22.0),
+            p.on_yellow,
         );
         ui.vertical(|ui| {
-            ui.label(theme::strong(heading).size(17.0));
+            ui.label(theme::stencil(heading, 22.0));
             ui.add_space(-4.0);
             theme::muted(ui, subtitle);
         });
@@ -3950,13 +4002,13 @@ fn dialog_footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// A pill-shaped button that opens a menu.
 fn pill_menu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
-        ui.spacing_mut().button_padding = Vec2::new(22.0, 0.0);
+        ui.spacing_mut().button_padding = Vec2::new(16.0, 0.0);
         let button = egui::Button::new(theme::weighted(
             format!("{label}  {}", icon::CARET_DOWN),
             14.0,
             700.0,
         ))
-        .corner_radius(CornerRadius::same(22))
+        .corner_radius(CornerRadius::same(4))
         .min_size(Vec2::new(0.0, 44.0));
         egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.set_min_width(210.0);
@@ -3978,11 +4030,25 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    // Ink track with a lane-yellow knob when on; a ruled, empty track when off.
     let bg = if *on { p.accent } else { p.track };
-    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(13),
+        bg,
+        if *on {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.5, p.border_strong)
+        },
+        egui::StrokeKind::Inside,
+    );
     let x = egui::lerp(rect.left() + 13.0..=rect.right() - 13.0, t);
-    ui.painter()
-        .circle_filled(egui::pos2(x, rect.center().y), 10.0, Color32::WHITE);
+    ui.painter().circle_filled(
+        egui::pos2(x, rect.center().y),
+        9.0,
+        if *on { p.yellow } else { p.border_strong },
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -4005,13 +4071,13 @@ fn category_badge(ui: &mut Ui, category: &str, size: f32) {
     let p = Palette::of(ui);
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter()
-        .rect_filled(r, CornerRadius::same((size * 0.25) as u8), p.accent_soft);
+        .rect_filled(r, CornerRadius::same(4), p.accent_soft);
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
         category_glyph(category),
         FontId::proportional(size * 0.46),
-        p.accent,
+        p.text,
     );
 }
 
@@ -4032,12 +4098,12 @@ fn recipe_row(
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(16),
+        CornerRadius::same(4),
         fill,
         if selected {
-            Stroke::new(2.0, p.accent)
+            Stroke::new(2.0, p.text)
         } else {
-            Stroke::NONE
+            Stroke::new(1.0, p.border)
         },
         egui::StrokeKind::Inside,
     );
@@ -4185,21 +4251,20 @@ impl eframe::App for App {
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(p.sidebar).inner_margin(Margin {
-                left: 19,
-                right: 19,
+                left: 20,
+                right: 20,
                 top: 18,
                 bottom: 12,
             }))
             .show(ui, |ui| self.aside(ui));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
-                left: 28,
-                right: 28,
-                top: 22,
+                left: 24,
+                right: 24,
+                top: 16,
                 bottom: 0,
             }))
             .show(ui, |ui| {
-                let area = ui.max_rect();
                 if let Some(e) = &self.load_error {
                     theme::callout(ui, Tone::Danger, icon::WARNING, |ui| {
                         ui.label(format!("Could not load settings: {e}"));
@@ -4212,7 +4277,6 @@ impl eframe::App for App {
                     View::Runtimes => self.runtimes_view(ui),
                     View::Settings => self.settings_view(ui),
                 }
-                self.nav_pill(&ctx, area);
             });
         self.dialogs(&ctx);
         if self.upd.lock().unwrap().quit {

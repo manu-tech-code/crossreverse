@@ -14,8 +14,9 @@ pub use egui_phosphor::regular as icon;
 
 /// Every colour the app paints with. One palette per appearance.
 ///
-/// The "Crossing" direction is a warm paper page with white cards, a teal
-/// primary, a yellow call to action and a dark navy for floating chrome.
+/// The "Container Yard" direction: concrete ground, white panels, ink
+/// buttons, lane-marking yellow for the one thing to do next, and one paint
+/// colour per bottle (`bottle_paint`).
 #[derive(Clone, Copy)]
 pub struct Palette {
     /// Page background.
@@ -51,15 +52,10 @@ pub struct Palette {
     pub navy: Color32,
     /// Dashed outline of the drop box.
     pub dashed: Color32,
-    /// "System ready" panel.
-    pub ready_bg: Color32,
-    pub ready_fg: Color32,
     /// Update notice, and the yellow "Found on this Mac" panel.
     pub note_bg: Color32,
     pub note_fg: Color32,
     pub found_bg: Color32,
-    pub found_inner: Color32,
-    pub found_sub: Color32,
     /// The "Default" badge.
     pub badge_bg: Color32,
     /// Switch track when off.
@@ -69,76 +65,71 @@ pub struct Palette {
     pub danger: Color32,
 }
 
+/// Night: the same yard under floodlights. Concrete turns charcoal, the
+/// panels slightly darker than the ground, ink buttons become light.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(15, 28, 33),
-    sidebar: Color32::from_rgb(21, 36, 43),
-    surface: Color32::from_rgb(24, 40, 47),
-    field: Color32::from_rgb(33, 54, 62),
-    hover: Color32::from_rgb(40, 64, 73),
-    pressed: Color32::from_rgb(48, 76, 87),
-    border: Color32::from_rgb(40, 62, 70),
-    border_strong: Color32::from_rgb(62, 90, 100),
-    text: Color32::from_rgb(232, 240, 242),
-    text_muted: Color32::from_rgb(150, 175, 184),
-    text_faint: Color32::from_rgb(112, 137, 147),
-    accent: Color32::from_rgb(28, 132, 152),
-    accent_hover: Color32::from_rgb(36, 150, 170),
-    accent_pressed: Color32::from_rgb(22, 114, 132),
-    accent_soft: Color32::from_rgb(30, 62, 72),
-    on_accent: Color32::WHITE,
-    link: Color32::from_rgb(112, 200, 214),
-    yellow: Color32::from_rgb(255, 201, 77),
-    on_yellow: Color32::from_rgb(36, 26, 0),
-    navy: Color32::from_rgb(10, 46, 58),
-    dashed: Color32::from_rgb(79, 143, 146),
-    ready_bg: Color32::from_rgb(22, 64, 44),
-    ready_fg: Color32::from_rgb(160, 224, 186),
-    note_bg: Color32::from_rgb(78, 62, 20),
-    note_fg: Color32::from_rgb(255, 236, 190),
-    found_bg: Color32::from_rgb(88, 68, 22),
-    found_inner: Color32::from_rgb(62, 49, 16),
-    found_sub: Color32::from_rgb(222, 202, 146),
-    badge_bg: Color32::from_rgb(104, 82, 26),
-    track: Color32::from_rgb(70, 96, 106),
-    success: Color32::from_rgb(90, 200, 140),
+    bg: Color32::from_rgb(43, 46, 49),
+    sidebar: Color32::from_rgb(31, 34, 37),
+    surface: Color32::from_rgb(31, 34, 37),
+    field: Color32::from_rgb(38, 41, 44),
+    hover: Color32::from_rgb(48, 52, 56),
+    pressed: Color32::from_rgb(58, 62, 66),
+    border: Color32::from_rgb(58, 62, 66),
+    border_strong: Color32::from_rgb(142, 147, 152),
+    text: Color32::from_rgb(236, 237, 238),
+    text_muted: Color32::from_rgb(169, 173, 177),
+    text_faint: Color32::from_rgb(143, 148, 153),
+    accent: Color32::from_rgb(236, 237, 238),
+    accent_hover: Color32::WHITE,
+    accent_pressed: Color32::from_rgb(208, 210, 212),
+    accent_soft: Color32::from_rgb(70, 62, 24),
+    on_accent: Color32::from_rgb(28, 31, 34),
+    link: Color32::from_rgb(236, 237, 238),
+    yellow: Color32::from_rgb(242, 197, 0),
+    on_yellow: Color32::from_rgb(28, 31, 34),
+    navy: Color32::from_rgb(20, 23, 26),
+    dashed: Color32::from_rgb(142, 147, 152),
+    note_bg: Color32::from_rgb(251, 230, 207),
+    note_fg: Color32::from_rgb(28, 31, 34),
+    found_bg: Color32::from_rgb(31, 34, 37),
+    badge_bg: Color32::from_rgb(242, 197, 0),
+    track: Color32::from_rgb(70, 74, 78),
+    success: Color32::from_rgb(111, 203, 147),
     warning: Color32::from_rgb(240, 180, 76),
-    danger: Color32::from_rgb(242, 110, 100),
+    danger: Color32::from_rgb(255, 156, 146),
 };
 
+/// Day: wet concrete, white panels, ink and lane-marking yellow.
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(247, 245, 239),
+    bg: Color32::from_rgb(211, 210, 205),
     sidebar: Color32::WHITE,
     surface: Color32::WHITE,
-    field: Color32::from_rgb(232, 241, 240),
-    hover: Color32::from_rgb(220, 234, 232),
-    pressed: Color32::from_rgb(207, 226, 224),
-    border: Color32::from_rgb(219, 231, 230),
-    border_strong: Color32::from_rgb(196, 214, 212),
-    text: Color32::from_rgb(16, 38, 47),
-    text_muted: Color32::from_rgb(74, 99, 112),
-    text_faint: Color32::from_rgb(110, 132, 143),
-    accent: Color32::from_rgb(15, 106, 122),
-    accent_hover: Color32::from_rgb(11, 95, 109),
-    accent_pressed: Color32::from_rgb(8, 80, 92),
-    accent_soft: Color32::from_rgb(226, 237, 236),
+    field: Color32::from_rgb(241, 240, 236),
+    hover: Color32::from_rgb(231, 230, 225),
+    pressed: Color32::from_rgb(218, 217, 211),
+    border: Color32::from_rgb(189, 188, 182),
+    border_strong: Color32::from_rgb(107, 111, 115),
+    text: Color32::from_rgb(28, 31, 34),
+    text_muted: Color32::from_rgb(74, 77, 80),
+    text_faint: Color32::from_rgb(92, 96, 100),
+    accent: Color32::from_rgb(28, 31, 34),
+    accent_hover: Color32::from_rgb(52, 57, 61),
+    accent_pressed: Color32::BLACK,
+    accent_soft: Color32::from_rgb(252, 241, 187),
     on_accent: Color32::WHITE,
-    link: Color32::from_rgb(11, 95, 109),
-    yellow: Color32::from_rgb(255, 201, 77),
-    on_yellow: Color32::from_rgb(36, 26, 0),
-    navy: Color32::from_rgb(13, 58, 74),
-    dashed: Color32::from_rgb(79, 143, 146),
-    ready_bg: Color32::from_rgb(225, 242, 232),
-    ready_fg: Color32::from_rgb(20, 73, 44),
-    note_bg: Color32::from_rgb(255, 240, 196),
-    note_fg: Color32::from_rgb(43, 32, 0),
-    found_bg: Color32::from_rgb(255, 231, 174),
-    found_inner: Color32::from_rgb(255, 248, 230),
-    found_sub: Color32::from_rgb(94, 74, 29),
-    badge_bg: Color32::from_rgb(255, 233, 173),
-    track: Color32::from_rgb(185, 201, 200),
-    success: Color32::from_rgb(23, 105, 63),
-    warning: Color32::from_rgb(138, 90, 0),
-    danger: Color32::from_rgb(192, 57, 43),
+    link: Color32::from_rgb(28, 31, 34),
+    yellow: Color32::from_rgb(242, 197, 0),
+    on_yellow: Color32::from_rgb(28, 31, 34),
+    navy: Color32::from_rgb(28, 31, 34),
+    dashed: Color32::from_rgb(28, 31, 34),
+    note_bg: Color32::from_rgb(251, 230, 207),
+    note_fg: Color32::from_rgb(28, 31, 34),
+    found_bg: Color32::WHITE,
+    badge_bg: Color32::from_rgb(242, 197, 0),
+    track: Color32::from_rgb(230, 229, 224),
+    success: Color32::from_rgb(30, 123, 69),
+    warning: Color32::from_rgb(165, 84, 0),
+    danger: Color32::from_rgb(179, 38, 30),
 };
 
 impl Palette {
@@ -162,29 +153,63 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::System);
 }
 
+/// The stencil family: container names and page titles only.
+pub fn stencil_family() -> FontFamily {
+    FontFamily::Name("stencil".into())
+}
+
 fn fonts() -> FontDefinitions {
     let mut f = FontDefinitions::default();
-    for (name, path, family) in [
+    // Chivo (UI) and Saira Stencil One (container names, page titles) ship
+    // in the binary, so every Mac shows the same type. Both are under the
+    // SIL Open Font License (assets/fonts/OFL-*.txt).
+    f.font_data.insert(
+        "chivo".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/Chivo.ttf"
+        ))),
+    );
+    f.font_data.insert(
+        "saira-stencil".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/SairaStencilOne-Regular.ttf"
+        ))),
+    );
+    if let Some(list) = f.families.get_mut(&FontFamily::Proportional) {
+        list.insert(0, "chivo".into());
+    }
+    // Glyphs Chivo lacks fall back to the system font when there is one.
+    for (name, path, family, at) in [
         (
             "sf-pro",
             "/System/Library/Fonts/SFNS.ttf",
             FontFamily::Proportional,
+            1,
         ),
         (
             "sf-mono",
             "/System/Library/Fonts/SFNSMono.ttf",
             FontFamily::Monospace,
+            0,
         ),
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             f.font_data
                 .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
             if let Some(list) = f.families.get_mut(&family) {
-                list.insert(0, name.into());
+                list.insert(at, name.into());
             }
         }
     }
     egui_phosphor::add_to_fonts(&mut f, egui_phosphor::Variant::Regular);
+    let mut stencil = vec!["saira-stencil".to_string()];
+    stencil.extend(
+        f.families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    f.families.insert(stencil_family(), stencil);
     f
 }
 
@@ -199,7 +224,7 @@ fn style(p: &Palette, dark: bool) -> Style {
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
     v.window_stroke = Stroke::new(1.0, p.border);
-    v.window_corner_radius = CornerRadius::same(24);
+    v.window_corner_radius = CornerRadius::same(6);
     v.window_shadow = Shadow {
         offset: [0, 12],
         blur: 36,
@@ -212,7 +237,7 @@ fn style(p: &Palette, dark: bool) -> Style {
         spread: 0,
         color: Color32::from_black_alpha(if dark { 90 } else { 30 }),
     };
-    v.menu_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(4);
     v.extreme_bg_color = p.surface;
     v.text_edit_bg_color = Some(p.surface);
     v.faint_bg_color = p.field;
@@ -221,14 +246,14 @@ fn style(p: &Palette, dark: bool) -> Style {
     v.error_fg_color = p.danger;
     v.weak_text_color = Some(p.text_muted);
     v.selection.bg_fill = p.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, p.accent);
-    v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+    v.selection.stroke = Stroke::new(1.0, p.text);
+    v.text_cursor.stroke = Stroke::new(2.0, p.text);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = false;
 
     // Inputs and drop-downs are rounded rectangles; buttons are pills and
     // draw themselves (`button`).
-    let radius = CornerRadius::same(14);
+    let radius = CornerRadius::same(4);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.surface;
     w.noninteractive.weak_bg_fill = p.surface;
@@ -238,20 +263,20 @@ fn style(p: &Palette, dark: bool) -> Style {
 
     w.inactive.bg_fill = p.surface;
     w.inactive.weak_bg_fill = p.surface;
-    w.inactive.bg_stroke = Stroke::new(1.0, p.border_strong);
+    w.inactive.bg_stroke = Stroke::new(1.5, p.border_strong);
     w.inactive.fg_stroke = Stroke::new(1.0, p.text);
     w.inactive.corner_radius = radius;
 
     w.hovered.bg_fill = p.hover;
     w.hovered.weak_bg_fill = p.hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    w.hovered.bg_stroke = Stroke::new(1.5, p.text);
     w.hovered.fg_stroke = Stroke::new(1.0, p.text);
     w.hovered.corner_radius = radius;
     w.hovered.expansion = 0.0;
 
     w.active.bg_fill = p.pressed;
     w.active.weak_bg_fill = p.pressed;
-    w.active.bg_stroke = Stroke::new(1.0, p.border_strong);
+    w.active.bg_stroke = Stroke::new(1.5, p.text);
     w.active.fg_stroke = Stroke::new(1.0, p.text);
     w.active.corner_radius = radius;
     w.active.expansion = 0.0;
@@ -293,14 +318,53 @@ pub fn weighted(text: impl Into<String>, size: f32, wght: f32) -> RichText {
     RichText::new(text).size(size).variation("wght", wght)
 }
 
-/// The page title (28 px, extra bold).
+/// The page title: Saira Stencil One, 24 px, lightly tracked.
 pub fn title(text: impl Into<String>) -> RichText {
-    weighted(text, 28.0, 800.0)
+    stencil(text, 24.0)
 }
 
-/// A section heading (22 px, bold).
+/// Stencil text at a given size (container names, page titles).
+pub fn stencil(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, stencil_family()))
+        .extra_letter_spacing(size * 0.03)
+}
+
+/// A section heading (20 px, bold).
 pub fn heading(text: impl Into<String>) -> RichText {
-    weighted(text, 22.0, 700.0)
+    weighted(text, 20.0, 700.0)
+}
+
+/// One line of stencil text; paint it with `Painter::galley`.
+pub fn stencil_galley(ui: &Ui, text: &str, size: f32) -> Arc<egui::Galley> {
+    egui::WidgetText::from(stencil(text, size).color(Color32::PLACEHOLDER)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    )
+}
+
+/// The faint slab joints of the yard floor, drawn under a page.
+pub fn joints(ui: &Ui, rect: egui::Rect) {
+    let dark = ui.visuals().dark_mode;
+    let c = if dark {
+        Color32::from_rgb(53, 56, 60)
+    } else {
+        Color32::from_rgb(195, 194, 188)
+    };
+    let painter = ui.painter();
+    let step = 220.0;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, c));
+        x += step;
+    }
+    let mut y = rect.top() + step * 0.5;
+    while y < rect.bottom() {
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, c));
+        y += step;
+    }
 }
 
 /// Lays out one line of bold text without wrapping; paint it with `Painter::galley`.
@@ -342,17 +406,17 @@ pub fn card_frame(ui: &Ui) -> Frame {
     let p = Palette::of(ui);
     Frame::new()
         .fill(p.surface)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(24))
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(18))
 }
 
-/// A card with a 2 px teal outline (the default bottle, the default runtime).
+/// A card with a 2 px ink outline (the default runtime).
 pub fn card_frame_selected(ui: &Ui) -> Frame {
     let p = Palette::of(ui);
     card_frame(ui)
-        .stroke(Stroke::new(2.0, p.accent))
-        .inner_margin(Margin::same(16))
+        .stroke(Stroke::new(2.0, p.text))
+        .inner_margin(Margin::same(17))
 }
 
 /// A card filling the available width.
@@ -504,40 +568,6 @@ pub fn section_body<R>(
 
 // ---------- drawing helpers ----------
 
-/// Fills `rect` with a linear gradient at a CSS-style `angle_deg` (0 is up,
-/// 90 is right).
-pub fn gradient_rect(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    a: Color32,
-    b: Color32,
-    angle_deg: f32,
-) {
-    let t = angle_deg.to_radians();
-    let dir = Vec2::new(t.sin(), -t.cos());
-    let len = (rect.width() * t.sin()).abs() + (rect.height() * t.cos()).abs();
-    let at = |p: egui::Pos2| -> Color32 {
-        let k = ((p - rect.center()).dot(dir) / len + 0.5).clamp(0.0, 1.0);
-        Color32::from_rgb(
-            egui::lerp(a.r() as f32..=b.r() as f32, k) as u8,
-            egui::lerp(a.g() as f32..=b.g() as f32, k) as u8,
-            egui::lerp(a.b() as f32..=b.b() as f32, k) as u8,
-        )
-    };
-    let mut mesh = egui::Mesh::default();
-    for p in [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ] {
-        mesh.colored_vertex(p, at(p));
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
 /// A dashed rounded-rectangle outline.
 pub fn dashed_round_rect_shape(
     rect: egui::Rect,
@@ -629,35 +659,33 @@ pub fn round_rect_shape(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Teal fill.
+    /// Ink fill with a yellow rule along its foot (light fill at night).
     Primary,
     /// White with an outline.
     Secondary,
-    /// No frame; teal text.
+    /// No frame; ink text.
     Ghost,
     Danger,
-    /// The yellow call to action.
+    /// The lane-marking yellow call to action.
     Yellow,
-    /// Near-black fill, for "Use".
-    Dark,
-    /// Dark brown fill, for "Update Now" on its yellow panel.
+    /// Burnt-orange fill, for "Update Now" on its pale orange panel.
     Ink,
 }
 
 /// Width of an icon-only button (menus use the same).
 pub const ICON_BUTTON: f32 = 36.0;
 
-/// A pill button with an optional leading icon, 40 px tall.
+/// A button with an optional leading icon, 40 px tall.
 pub fn button(ui: &mut Ui, kind: Kind, glyph: Option<&str>, label: &str) -> Response {
     button_h(ui, kind, glyph, label, 40.0)
 }
 
-/// A pill button of a given height (44 for the main calls to action).
+/// A button of a given height (44 for the main calls to action).
 pub fn button_h(ui: &mut Ui, kind: Kind, glyph: Option<&str>, label: &str, h: f32) -> Response {
     button_sized(ui, kind, glyph, label, h, None)
 }
 
-/// A pill button as wide as the space it is in.
+/// A button as wide as the space it is in.
 pub fn button_full(ui: &mut Ui, kind: Kind, glyph: Option<&str>, label: &str, h: f32) -> Response {
     let w = ui.available_width();
     button_sized(ui, kind, glyph, label, h, Some(w))
@@ -673,6 +701,12 @@ fn button_sized(
 ) -> Response {
     let p = Palette::of(ui);
     let icon_only = glyph.is_some() && label.is_empty();
+    // Labelled quiet buttons are ruled like the rest; only icons go bare.
+    let kind = if kind == Kind::Ghost && !icon_only {
+        Kind::Secondary
+    } else {
+        kind
+    };
     let text = match (glyph, label.is_empty()) {
         (Some(g), true) => g.to_string(),
         (Some(g), false) => format!("{g}  {label}"),
@@ -680,7 +714,7 @@ fn button_sized(
     };
     let size = if icon_only { 17.0 } else { 14.0 };
     let galley = galley(ui, &text, size, 700.0);
-    let pad = if kind == Kind::Ghost { 10.0 } else { h / 2.0 };
+    let pad = if kind == Kind::Ghost { 10.0 } else { 16.0 };
     let width = if let Some(w) = full {
         w
     } else if icon_only {
@@ -692,11 +726,7 @@ fn button_sized(
     if ui.is_rect_visible(rect) {
         let (hovered, pressed) = (resp.hovered(), resp.is_pointer_button_down_on());
         let dark = ui.visuals().dark_mode;
-        let ink = if dark {
-            p.navy
-        } else {
-            Color32::from_rgb(16, 38, 47)
-        };
+        let outline = if dark { p.border_strong } else { p.text };
         let pick = |base: Color32, hover: Color32, press: Color32| {
             if pressed {
                 press
@@ -714,7 +744,7 @@ fn button_sized(
             ),
             Kind::Secondary => (
                 pick(p.surface, p.field, p.hover),
-                Stroke::new(1.0, p.border_strong),
+                Stroke::new(1.5, outline),
                 p.text,
             ),
             Kind::Ghost => (
@@ -728,7 +758,7 @@ fn button_sized(
                 } else {
                     p.surface
                 },
-                Stroke::new(1.0, p.danger),
+                Stroke::new(1.5, p.danger),
                 if pressed || hovered {
                     Color32::WHITE
                 } else {
@@ -738,22 +768,18 @@ fn button_sized(
             Kind::Yellow => (
                 pick(
                     p.yellow,
-                    Color32::from_rgb(255, 213, 110),
-                    Color32::from_rgb(245, 188, 55),
+                    Color32::from_rgb(255, 213, 51),
+                    Color32::from_rgb(222, 178, 0),
                 ),
-                Stroke::NONE,
+                Stroke::new(1.5, p.on_yellow),
                 p.on_yellow,
             ),
-            Kind::Dark => (
-                pick(ink, ink.gamma_multiply(0.85), ink.gamma_multiply(0.7)),
-                Stroke::NONE,
-                Color32::WHITE,
-            ),
+            // "Update Now" on its pale orange panel.
             Kind::Ink => (
                 pick(
-                    p.on_yellow,
-                    p.on_yellow.gamma_multiply(0.85),
-                    p.on_yellow.gamma_multiply(0.7),
+                    p.warning,
+                    p.warning.gamma_multiply(0.88),
+                    p.warning.gamma_multiply(0.75),
                 ),
                 Stroke::NONE,
                 Color32::WHITE,
@@ -767,11 +793,27 @@ fn button_sized(
         let painter = ui.painter();
         painter.rect(
             rect,
-            CornerRadius::same((h / 2.0) as u8),
+            CornerRadius::same(4),
             fill,
             stroke,
             StrokeKind::Inside,
         );
+        // The call to action carries a lane-marking rule along its foot.
+        if kind == Kind::Primary && !dark && h >= 40.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 1.0, rect.bottom() - 4.0),
+                    egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+                ),
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 3,
+                    se: 3,
+                },
+                p.yellow,
+            );
+        }
         painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
     }
     if ui.is_enabled() {
@@ -804,29 +846,6 @@ pub fn link_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
     };
     ui.painter().galley(r.center() - g.size() / 2.0, g, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A "+ New bottle"-style button: teal text on a dashed teal outline.
-pub fn dashed_button(ui: &mut Ui, label: &str) -> Response {
-    let p = Palette::of(ui);
-    let g = galley(ui, label, 14.0, 700.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::click());
-    let fill = if resp.hovered() {
-        p.field
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(20), fill);
-    ui.painter().add(dashed_round_rect_shape(
-        rect.shrink(0.5),
-        20.0,
-        Stroke::new(1.0, p.dashed),
-        5.0,
-        4.0,
-    ));
-    ui.painter()
-        .galley(rect.center() - g.size() / 2.0, g, p.link);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 // ---------- chips and status ----------
@@ -865,7 +884,7 @@ pub fn chip(ui: &mut Ui, text: &str, tone: Tone) -> Response {
     } else {
         fg.gamma_multiply(if ui.visuals().dark_mode { 0.16 } else { 0.11 })
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, fg);
     resp
@@ -875,11 +894,11 @@ pub fn chip(ui: &mut Ui, text: &str, tone: Tone) -> Response {
 pub fn default_badge(ui: &mut Ui, text: &str) -> Response {
     let p = Palette::of(ui);
     let g = galley(ui, text, 12.0, 700.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 20.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 22.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), p.badge_bg);
+        .rect_filled(rect, CornerRadius::same(3), p.badge_bg);
     ui.painter()
-        .galley(rect.center() - g.size() / 2.0, g, p.text);
+        .galley(rect.center() - g.size() / 2.0, g, p.on_yellow);
     resp
 }
 
@@ -942,8 +961,8 @@ pub fn single_line_weighted(
     )
 }
 
-/// Segmented control. Returns true when the selection changed. On a dark
-/// card (`on_dark`) the selected option is yellow.
+/// Segmented control: a ruled box, the selected option solid ink (yellow on
+/// a dark card). Returns true when the selection changed.
 pub fn segmented_styled<T: PartialEq + Copy>(
     ui: &mut Ui,
     value: &mut T,
@@ -952,37 +971,49 @@ pub fn segmented_styled<T: PartialEq + Copy>(
 ) -> bool {
     let p = Palette::of(ui);
     let mut changed = false;
-    let (track, sel_fill, sel_fg, fg) = if on_dark {
+    let (track, edge, sel_fill, sel_fg, fg) = if on_dark {
         (
-            Color32::from_white_alpha(36),
+            Color32::from_white_alpha(20),
+            Color32::from_white_alpha(120),
             p.yellow,
             p.on_yellow,
             Color32::WHITE,
         )
     } else {
-        (p.field, p.accent, p.on_accent, p.text)
+        (
+            p.surface,
+            if ui.visuals().dark_mode {
+                p.border_strong
+            } else {
+                p.text
+            },
+            p.accent,
+            p.on_accent,
+            p.text,
+        )
     };
     Frame::new()
         .fill(track)
-        .corner_radius(CornerRadius::same(21))
-        .inner_margin(Margin::same(4))
+        .stroke(Stroke::new(1.5, edge))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(0))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal(|ui| {
                 for (v, label) in options {
                     let selected = *value == *v;
-                    let galley = galley(ui, label, 13.0, 700.0);
+                    let galley = galley(ui, label, 14.0, 700.0);
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(galley.size().x + 28.0, 34.0),
+                        Vec2::new(galley.size().x + 32.0, 37.0),
                         Sense::click(),
                     );
                     if selected {
                         ui.painter()
-                            .rect_filled(rect, CornerRadius::same(17), sel_fill);
+                            .rect_filled(rect, CornerRadius::same(2), sel_fill);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(17),
+                            CornerRadius::same(2),
                             Color32::from_black_alpha(14),
                         );
                     }
@@ -1005,29 +1036,55 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     segmented_styled(ui, value, options, false)
 }
 
-/// Tabs as separate pills; the selected one is solid ink. Returns true when
-/// the selection changed.
+/// Tabs on a rule: the selected one is a white tab with a yellow cap, the
+/// others plain text. Returns true when the selection changed.
 pub fn pill_tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let p = Palette::of(ui);
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
         for (v, label) in options {
             let selected = *value == *v;
             let g = galley(ui, label, 14.0, if selected { 700.0 } else { 500.0 });
+            let h = if selected { 44.0 } else { 40.0 };
             let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(g.size().x + 44.0, 44.0), Sense::click());
+            let tab =
+                egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - h), rect.max);
             if selected {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(20), p.text);
+                ui.painter().rect(
+                    tab,
+                    CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
+                    p.surface,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(tab.min, Vec2::new(tab.width(), 4.0)),
+                    CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
+                    p.yellow,
+                );
             } else if resp.hovered() {
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(20), p.hover);
+                    .rect_filled(tab, CornerRadius::same(4), p.hover);
             }
             ui.painter().galley(
-                rect.center() - g.size() / 2.0,
+                egui::pos2(
+                    tab.center().x - g.size().x / 2.0,
+                    tab.center().y - g.size().y / 2.0 + 1.0,
+                ),
                 g,
-                if selected { p.bg } else { p.text },
+                p.text,
             );
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
                 *value = *v;
@@ -1035,6 +1092,14 @@ pub fn pill_tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             }
         }
     });
+    // The rule under the tabs, passing behind the selected one.
+    let r = row.response.rect;
+    let y = r.bottom() - 0.5;
+    let rule = ui.painter().add(egui::Shape::Noop);
+    ui.painter().set(
+        rule,
+        egui::Shape::hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border)),
+    );
     changed
 }
 
@@ -1050,9 +1115,9 @@ pub fn tile(
     let hovered = resp.hovered();
     ui.painter().rect(
         rect,
-        CornerRadius::same(20),
+        CornerRadius::same(4),
         if hovered { p.field } else { p.surface },
-        Stroke::NONE,
+        Stroke::new(1.0, p.border),
         StrokeKind::Inside,
     );
     let icon_rect = egui::Rect::from_center_size(
@@ -1085,7 +1150,7 @@ pub fn callout(ui: &mut Ui, tone: Tone, glyph: &str, add: impl FnOnce(&mut Ui)) 
     Frame::new()
         .fill(c.gamma_multiply(if ui.visuals().dark_mode { 0.14 } else { 0.09 }))
         .stroke(Stroke::new(1.0, c.gamma_multiply(0.45)))
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1130,8 +1195,14 @@ pub fn advanced_bar(ui: &mut Ui, id: &str, label: &str) -> bool {
     let g = single_line(ui, label, 14.0, p.text, ui.available_width() - 70.0);
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
-    let fill = if resp.hovered() { p.hover } else { p.field };
-    ui.painter().rect_filled(rect, CornerRadius::same(23), fill);
+    let fill = if resp.hovered() { p.hover } else { p.surface };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
     ui.painter().galley(
         egui::pos2(rect.left() + 20.0, rect.center().y - g.size().y / 2.0),
         g,
@@ -1162,10 +1233,10 @@ pub fn list_row(ui: &mut Ui, name: &str, subtitle: &str) -> Response {
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
     let fill = if resp.hovered() { p.hover } else { p.field };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
     let av =
         egui::Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(32.0));
-    painter.rect_filled(av, CornerRadius::same(9), seeded_color(name));
+    painter.rect_filled(av, CornerRadius::same(6), seeded_color(name));
     painter.text(
         av.center(),
         Align2::CENTER_CENTER,
