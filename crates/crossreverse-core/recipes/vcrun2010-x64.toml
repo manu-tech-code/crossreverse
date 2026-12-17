@@ -1,0 +1,18 @@
+id = "vcrun2010-x64"
+name = "Microsoft Visual C++ 2010 Redistributable (x64)"
+category = "Runtimes"
+component = true
+description = "64-bit C/C++ runtime (msvcr100/msvcp100) for programs built with Visual Studio 2010."
+homepage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
+download_globs = ["vcredist_x64.exe"]
+
+[installer]
+url = "https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x64.exe"
+sha256 = "f3b7a76d84d23f91957aa18456a14b4e90609e4ce8194c5653384ed38dada6f3"
+file_name = "vcredist_2010_x64.exe"
+args = ["/q", "/norestart"]
+ok_exit_codes = [0, 3010, 1638]
+
+[dll_overrides]
+msvcp100 = "native,builtin"
+msvcr100 = "native,builtin"

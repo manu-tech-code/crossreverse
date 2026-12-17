@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod install;
 pub mod launcher;
 pub mod lnk;
+pub mod local;
 pub mod lock;
 pub mod logs;
 pub mod maintenance;

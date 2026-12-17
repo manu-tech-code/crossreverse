@@ -437,6 +437,15 @@ const BUILTIN: &[(&str, &str)] = &[
     ("vcrun2015.toml", include_str!("../recipes/vcrun2015.toml")),
     ("vcrun2019.toml", include_str!("../recipes/vcrun2019.toml")),
     ("xna40.toml", include_str!("../recipes/xna40.toml")),
+    (
+        "vcrun2008-x64.toml",
+        include_str!("../recipes/vcrun2008-x64.toml"),
+    ),
+    (
+        "vcrun2010-x64.toml",
+        include_str!("../recipes/vcrun2010-x64.toml"),
+    ),
+    ("openal.toml", include_str!("../recipes/openal.toml")),
     ("corefonts.toml", include_str!("../recipes/corefonts.toml")),
 ];
 

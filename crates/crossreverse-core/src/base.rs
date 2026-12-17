@@ -1,20 +1,32 @@
-//! New bottles with the common Windows dependencies already installed.
+//! New bottles with the Windows packages games need already installed.
 //!
-//! Installing Microsoft's redistributables takes minutes, so it is done once
-//! per runtime into a hidden "base bottle" (`<bottles>/.base/<key>`), and
-//! each new bottle is an APFS clone of it. A base is rebuilt when its runtime
-//! or the component list changes. Wine Mono and Gecko come with the runtime;
-//! Microsoft's packages are downloaded from Microsoft, only after the user
-//! accepts its license terms. If a base cannot be built, the bottle is still
-//! created, without them, and the caller gets a warning saying why.
+//! Installing packages such as Visual C++ or .NET takes minutes, so it is done
+//! once per combination into a hidden "base bottle" (`<bottles>/.base/<key>`),
+//! and each new bottle is an APFS clone of it. Three things keep that cheap:
+//!
+//! * a base is built **on top of the closest base already saved** (one whose
+//!   packages are a subset of what is asked for), so adding one option
+//!   installs only that option instead of starting again;
+//! * all the installers are fetched at the same time, reusing copies already
+//!   on this Mac when their checksum matches (see [`crate::local`]);
+//! * if one package fails, only the options that need it are dropped and the
+//!   rest are kept.
+//!
+//! Wine Mono and Gecko come with the runtime. Microsoft's packages are
+//! downloaded from Microsoft, only after the user accepts its license terms.
+//! If nothing can be built, the bottle is still created, without the extras,
+//! and the caller gets a warning saying why.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::bottle::{Bottle, WineArch, FLAG_AUTO_GRAPHICS, SECTION_BOTTLE};
 use crate::error::{Error, IoContext, Result};
-use crate::install::{Installer, Progress};
+use crate::install::{cached_path, Installer, Progress};
 use crate::launcher::{new_bottle_id_now, Launcher};
 use crate::lock::{BottleLock, LOCK_FILE};
 use crate::recipe::{Catalog, Recipe};
@@ -28,20 +40,177 @@ use crate::template::{self, Template};
 pub const BASE_DIR: &str = ".base";
 
 /// Bump to rebuild every base after changing what goes into one.
-const BASE_REVISION: u32 = 3;
+const BASE_REVISION: u32 = 4;
 const BASE_STAMP: &str = "BaseStamp";
+const BASE_COMPONENTS: &str = "BaseComponents";
 
-/// Where Microsoft publishes the terms the user accepts.
+/// Where each vendor publishes the terms the user accepts.
 pub const VC_TERMS_URL: &str = "https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/";
 pub const DOTNET_TERMS_URL: &str = "https://dotnet.microsoft.com/dotnet_library_license.htm";
+pub const DIRECTX_TERMS_URL: &str = "https://www.microsoft.com/download/details.aspx?id=8109";
+pub const XNA_TERMS_URL: &str = "https://www.microsoft.com/download/details.aspx?id=20914";
+pub const OPENAL_URL: &str = "https://www.openal.org/";
 
-const VC_STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const PACKAGE_STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DOTNET_STEP_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// How long to wait for another process that is building a base.
 const BUILD_WAIT: Duration = Duration::from_secs(60 * 60);
 
 const LICENSES: &str = "Licenses";
 const MICROSOFT: &str = "Microsoft";
+const NEW_BOTTLE: &str = "NewBottle";
+const OPTIONS_KEY: &str = "Options";
+
+/// One thing a new bottle can come with.
+#[derive(Debug)]
+pub struct BottleOption {
+    /// Short name used on the command line and in settings.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    /// Recipes installed in every bottle.
+    pub recipes: &'static [&'static str],
+    /// Extra recipes (the 64-bit builds) installed in 64-bit bottles.
+    pub recipes_64: &'static [&'static str],
+    /// Needs the user to have accepted Microsoft's terms.
+    pub microsoft: bool,
+    pub terms_url: &'static str,
+    /// In the "recommended for games" set.
+    pub recommended: bool,
+}
+
+/// Every option, in the order they are installed: Visual C++ first, .NET
+/// before the packages that use it.
+pub const OPTIONS: &[BottleOption] = &[
+    BottleOption {
+        id: "vc2015",
+        label: "Visual C++ 2015–2022",
+        hint: "Most games made since 2015",
+        recipes: &["vcrun2022-x86"],
+        recipes_64: &["vcrun2022"],
+        microsoft: true,
+        terms_url: VC_TERMS_URL,
+        recommended: true,
+    },
+    BottleOption {
+        id: "vc2010",
+        label: "Visual C++ 2010",
+        hint: "Games from about 2010 to 2014",
+        recipes: &["vcrun2010"],
+        recipes_64: &["vcrun2010-x64"],
+        microsoft: true,
+        terms_url: VC_TERMS_URL,
+        recommended: true,
+    },
+    BottleOption {
+        id: "vc2008",
+        label: "Visual C++ 2008",
+        hint: "Games from about 2008 to 2010",
+        recipes: &["vcrun2008"],
+        recipes_64: &["vcrun2008-x64"],
+        microsoft: true,
+        terms_url: VC_TERMS_URL,
+        recommended: true,
+    },
+    BottleOption {
+        id: "dotnet40",
+        label: ".NET Framework 4.0",
+        hint: "Turns Wine Mono off in this bottle",
+        recipes: &["dotnet40"],
+        recipes_64: &[],
+        microsoft: true,
+        terms_url: DOTNET_TERMS_URL,
+        recommended: false,
+    },
+    BottleOption {
+        id: "dotnet48",
+        label: ".NET Framework 4.8",
+        hint: "Includes 4.0. Slow to install; turns Wine Mono off",
+        recipes: &["dotnet48"],
+        recipes_64: &[],
+        microsoft: true,
+        terms_url: DOTNET_TERMS_URL,
+        recommended: false,
+    },
+    BottleOption {
+        id: "directx9",
+        label: "DirectX 9–11 extras",
+        hint: "D3DX, XAudio and XInput for older games",
+        recipes: &["directx9"],
+        recipes_64: &[],
+        microsoft: true,
+        terms_url: DIRECTX_TERMS_URL,
+        recommended: true,
+    },
+    BottleOption {
+        id: "xna40",
+        label: "XNA Framework 4.0",
+        hint: "Indie games from 2010 to 2014; includes .NET 4.0",
+        recipes: &["xna40"],
+        recipes_64: &[],
+        microsoft: true,
+        terms_url: XNA_TERMS_URL,
+        recommended: false,
+    },
+    BottleOption {
+        id: "openal",
+        label: "OpenAL",
+        hint: "3D audio library many games use",
+        recipes: &["openal"],
+        recipes_64: &[],
+        microsoft: false,
+        terms_url: OPENAL_URL,
+        recommended: true,
+    },
+];
+
+/// The option called `id`.
+pub fn option(id: &str) -> Option<&'static BottleOption> {
+    OPTIONS.iter().find(|o| o.id == id)
+}
+
+/// The options in the "recommended for games" set.
+pub fn recommended() -> Vec<String> {
+    OPTIONS
+        .iter()
+        .filter(|o| o.recommended)
+        .map(|o| o.id.to_string())
+        .collect()
+}
+
+/// Known options from `ids`, once each, in install order.
+pub fn ordered(ids: &[String]) -> Vec<String> {
+    OPTIONS
+        .iter()
+        .filter(|o| ids.iter().any(|i| i == o.id))
+        .map(|o| o.id.to_string())
+        .collect()
+}
+
+/// Parses `vc2015,openal`, where `recommended`, `all` and `none` stand for
+/// sets of options.
+pub fn parse_options(list: &str) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for tok in list
+        .split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        match tok.to_ascii_lowercase().as_str() {
+            "recommended" => ids.extend(recommended()),
+            "all" => ids.extend(OPTIONS.iter().map(|o| o.id.to_string())),
+            "none" => {}
+            id if option(id).is_some() => ids.push(id.to_string()),
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "unknown option '{tok}'; choose from {}, recommended, all or none",
+                    OPTIONS.iter().map(|o| o.id).collect::<Vec<_>>().join(", ")
+                )))
+            }
+        }
+    }
+    Ok(ordered(&ids))
+}
 
 /// Whether the user has accepted Microsoft's redistributable terms.
 pub fn terms_accepted(settings: &Settings) -> bool {
@@ -56,15 +225,57 @@ pub fn accept_terms(settings: &Settings) -> Result<()> {
     s.save()
 }
 
+/// The options chosen for the last new bottle, if any were saved.
+pub fn saved_selection(settings: &Settings) -> Option<Vec<String>> {
+    parse_options(settings.file.get(NEW_BOTTLE, OPTIONS_KEY)?).ok()
+}
+
+/// Remembers the chosen options as the default for the next new bottle.
+pub fn save_selection(settings: &Settings, options: &[String]) -> Result<()> {
+    let mut s = Settings::load(&settings.user_dir)?;
+    let value = if options.is_empty() {
+        "none".to_string()
+    } else {
+        options.join(",")
+    };
+    s.file.set(NEW_BOTTLE, OPTIONS_KEY, &value);
+    s.save()
+}
+
 /// What to install besides what the runtime ships.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dependencies {
-    /// Visual C++ 2015-2022, x86 and (in 64-bit bottles) x64. Set only if the
-    /// user accepted Microsoft's terms.
-    pub visual_cpp: bool,
-    /// .NET Framework 4.8. Off by default: it is slow to install and turns
-    /// Wine Mono off for the whole bottle. Needs `visual_cpp`.
-    pub dotnet48: bool,
+    /// Ids from [`OPTIONS`].
+    pub options: Vec<String>,
+}
+
+impl Dependencies {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Visual C++ 2015-2022, the default for a user who accepted the terms.
+    pub fn visual_cpp() -> Self {
+        Self::from_ids(&["vc2015".to_string()])
+    }
+
+    pub fn from_ids(ids: &[String]) -> Self {
+        Dependencies {
+            options: ordered(ids),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.options.is_empty()
+    }
+
+    /// Whether any chosen option needs Microsoft's terms accepted.
+    pub fn needs_terms(&self) -> bool {
+        self.options
+            .iter()
+            .filter_map(|o| option(o))
+            .any(|o| o.microsoft)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,8 +295,66 @@ pub struct Created {
     pub warnings: Vec<String>,
 }
 
-/// Creates a bottle with `deps`, falling back to a plain bottle (with a
-/// warning) when they cannot be installed.
+/// How much work creating a bottle with some options will be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// No extras: Wine just sets up a plain bottle.
+    Plain,
+    /// A saved base has exactly this: the bottle is a copy, in about a second.
+    Ready,
+    /// A saved base has part of it; only `add` more packages are installed.
+    Extend { add: usize },
+    /// Nothing saved matches: `count` packages are downloaded and installed.
+    Build { count: usize },
+}
+
+/// A package that failed while a base was being built.
+struct BuildFailure {
+    /// The recipe that failed, when it was one of them.
+    recipe: Option<String>,
+    error: Error,
+}
+
+impl From<Error> for BuildFailure {
+    fn from(error: Error) -> Self {
+        BuildFailure {
+            recipe: None,
+            error,
+        }
+    }
+}
+
+/// The recipes `options` need, in install order, with each one's own
+/// dependencies first and nothing twice.
+pub fn plan(catalog: &Catalog, arch: WineArch, options: &[String]) -> Result<Vec<Recipe>> {
+    let mut out: Vec<Recipe> = Vec::new();
+    for o in OPTIONS.iter().filter(|o| options.iter().any(|w| w == o.id)) {
+        let mut ids: Vec<&str> = o.recipes.to_vec();
+        if arch == WineArch::Win64 {
+            ids.extend(o.recipes_64);
+        }
+        for id in ids {
+            let chain = catalog
+                .resolve(id)
+                .map_err(|_| Error::Unsupported(format!("there is no '{id}' recipe")))?;
+            for r in chain {
+                if r.untrusted {
+                    return Err(Error::Unsupported(format!(
+                        "recipe '{}' was replaced by an unverified one",
+                        r.id
+                    )));
+                }
+                if !out.iter().any(|p| p.id == r.id) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Creates a bottle with `deps`, falling back to what can be installed (with
+/// a warning for what cannot), down to a plain bottle.
 pub fn create_bottle(
     launcher: &Launcher,
     catalog: &Catalog,
@@ -99,22 +368,13 @@ pub fn create_bottle(
         return Err(Error::BottleExists(new.name.to_string()));
     }
     let runtime = launcher.runtime_for_new(new.template, new.runtime)?;
+    let arch = new.template.arch;
 
     let mut warnings = Vec::new();
-    let mut warn = |progress: &mut dyn FnMut(Progress), m: String| {
-        progress(Progress::Warning(m.clone()));
-        warnings.push(m);
-    };
-    // Richest first; drop .NET before giving up on Visual C++.
-    let mut attempts = Vec::new();
-    if deps.visual_cpp {
-        if deps.dotnet48 {
-            attempts.push(true);
-        }
-        attempts.push(false);
-    }
-    for dotnet48 in attempts {
-        match from_base(launcher, catalog, new, &runtime, dotnet48, progress) {
+    let mut wanted = ordered(&deps.options);
+    let asked = !wanted.is_empty();
+    while !wanted.is_empty() {
+        match from_base(launcher, catalog, new, &runtime, &wanted, progress) {
             Ok((bottle, installed)) => {
                 return Ok(Created {
                     bottle,
@@ -122,24 +382,27 @@ pub fn create_bottle(
                     warnings,
                 })
             }
-            Err(e) => {
-                let what = if dotnet48 {
-                    ".NET Framework 4.8"
-                } else {
-                    "Visual C++"
-                };
-                warn(
-                    progress,
-                    format!("could not prepare {what} for new bottles: {e}"),
-                );
+            Err(f) => {
+                // Drop only the options that need the package that failed.
+                let dropped = options_needing(catalog, arch, &wanted, f.recipe.as_deref());
+                let names: Vec<&str> = dropped
+                    .iter()
+                    .filter_map(|id| option(id))
+                    .map(|o| o.label)
+                    .collect();
+                let m = format!("could not prepare {}: {}", names.join(", "), f.error);
+                progress(Progress::Warning(m.clone()));
+                warnings.push(m);
+                wanted.retain(|w| !dropped.contains(w));
             }
         }
     }
-    if deps.visual_cpp {
-        warn(
-            progress,
-            "creating the bottle without Microsoft's packages; add them later with Install Software (vcrun2022, vcrun2022-x86)".into(),
-        );
+    if asked {
+        let m =
+            "creating the bottle without the extra packages; add them later with Install Software"
+                .to_string();
+        progress(Progress::Warning(m.clone()));
+        warnings.push(m);
     }
     let bottle = launcher.create_bottle(
         new.name,
@@ -155,50 +418,94 @@ pub fn create_bottle(
     })
 }
 
-fn components(catalog: &Catalog, arch: WineArch, dotnet48: bool) -> Result<Vec<Recipe>> {
-    let mut ids = vec!["vcrun2022-x86"];
-    if arch == WineArch::Win64 {
-        ids.push("vcrun2022");
-    }
-    if dotnet48 {
-        // 4.0 first: it puts the native mscoree.dll in place, which 4.8 needs.
-        ids.push("dotnet40");
-        ids.push("dotnet48");
-    }
-    ids.iter()
-        .map(|id| {
-            let r = catalog
-                .get(id)
-                .ok_or_else(|| Error::Unsupported(format!("there is no '{id}' recipe")))?;
-            if r.untrusted {
-                return Err(Error::Unsupported(format!(
-                    "recipe '{id}' was replaced by an unverified one"
-                )));
-            }
-            Ok(r.clone())
+/// The options among `wanted` whose packages include `recipe` (all of them
+/// when the failure was not a package).
+fn options_needing(
+    catalog: &Catalog,
+    arch: WineArch,
+    wanted: &[String],
+    recipe: Option<&str>,
+) -> Vec<String> {
+    let Some(recipe) = recipe else {
+        return wanted.to_vec();
+    };
+    let hit: Vec<String> = wanted
+        .iter()
+        .filter(|w| {
+            plan(catalog, arch, std::slice::from_ref(w))
+                .is_ok_and(|p| p.iter().any(|r| r.id == recipe))
         })
-        .collect()
+        .cloned()
+        .collect();
+    if hit.is_empty() {
+        wanted.to_vec()
+    } else {
+        hit
+    }
 }
 
-/// Makes sure the base for this runtime is current, then clones it.
-fn from_base(
+/// How much work a bottle with `options` would be right now.
+pub fn readiness(
     launcher: &Launcher,
     catalog: &Catalog,
-    new: &NewBottle,
-    runtime: &WineRuntime,
-    dotnet48: bool,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<(Bottle, Vec<String>)> {
-    let arch = new.template.arch;
-    let recipes = components(catalog, arch, dotnet48)?;
+    template: &Template,
+    runtime: Option<&str>,
+    options: &[String],
+) -> Result<Readiness> {
+    let options = ordered(options);
+    if options.is_empty() {
+        return Ok(Readiness::Plain);
+    }
+    let runtime = launcher.runtime_for_new(template, runtime)?;
+    let recipes = plan(catalog, template.arch, &options)?;
     let ids: Vec<String> = recipes.iter().map(|r| r.id.clone()).collect();
     let root = launcher.store.primary_root().join(BASE_DIR);
-    fs::create_dir_all(&root).at(&root)?;
-    let store = BottleStore::new(vec![root.clone()]);
-    let base_launcher = Launcher::new(launcher.settings, &store, launcher.runtimes);
-    // Held until the clone is done, so a rebuild cannot pull the base away.
-    let _lock = BottleLock::acquire_within(&root, BUILD_WAIT)?;
+    let store = BottleStore::new(vec![root]);
+    let bases = existing_bases(&store, &base_stamp(&runtime, template.arch));
+    Ok(match pick_base(&bases, &ids) {
+        (Some(_), _) => Readiness::Ready,
+        (None, Some(seed)) => Readiness::Extend {
+            add: ids.len() - seed.components.len(),
+        },
+        (None, None) => Readiness::Build { count: ids.len() },
+    })
+}
 
+/// Whether every installer `option` needs is already in the app's cache.
+pub fn option_downloaded(
+    settings: &Settings,
+    catalog: &Catalog,
+    arch: WineArch,
+    option: &str,
+) -> bool {
+    let Ok(recipes) = plan(catalog, arch, &[option.to_string()]) else {
+        return false;
+    };
+    let cache = settings.cache_dir();
+    recipes.iter().all(|r| {
+        r.installer.as_ref().is_none_or(|i| {
+            i.url.as_deref().is_some_and(|u| {
+                cached_path(u, i.sha256.as_deref(), i.file_name.as_deref(), &cache).is_some()
+            })
+        })
+    })
+}
+
+fn timeout_for(recipe: &str) -> Duration {
+    if recipe.starts_with("dotnet") || recipe.starts_with("xna") {
+        DOTNET_STEP_TIMEOUT
+    } else {
+        PACKAGE_STEP_TIMEOUT
+    }
+}
+
+/// What a saved base was built for: the runtime and the layout of the base.
+fn base_stamp(runtime: &WineRuntime, arch: WineArch) -> String {
+    format!("{BASE_REVISION} {} {}", arch.as_str(), runtime.stamp())
+}
+
+/// The folder name of the base holding exactly `ids`.
+fn base_key(runtime: &WineRuntime, arch: WineArch, ids: &[String]) -> String {
     let mut key: String = runtime
         .name
         .chars()
@@ -212,34 +519,112 @@ fn from_base(
         .collect();
     key.push('-');
     key.push_str(arch.as_str());
-    if dotnet48 {
-        key.push_str("-dotnet48");
+    let digest = Sha256::digest(ids.join(",").as_bytes());
+    key.push('-');
+    for b in digest.iter().take(4) {
+        key.push_str(&format!("{b:02x}"));
     }
-    let base = root.join(&key);
-    let stamp = format!("{BASE_REVISION} {} {}", ids.join("+"), runtime.stamp());
-    let current = store
-        .open(Some(&key))
-        .is_ok_and(|b| b.config.get(SECTION_BOTTLE, BASE_STAMP) == Some(stamp.as_str()));
-    if !current {
-        progress(Progress::Step(format!(
-            "Preparing Windows dependencies for runtime '{}' (first time only; this takes several minutes)",
-            runtime.name
-        )));
-        build(
-            &base_launcher,
-            catalog,
-            &key,
-            runtime,
-            arch,
-            &recipes,
-            &stamp,
-            progress,
-        )?;
-    }
+    key
+}
+
+/// A saved base and the packages it holds.
+struct SavedBase {
+    name: String,
+    components: BTreeSet<String>,
+}
+
+/// The finished bases built for `stamp`.
+fn existing_bases(store: &BottleStore, stamp: &str) -> Vec<SavedBase> {
+    store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| !b.name.ends_with(".building"))
+        .filter(|b| b.config.get(SECTION_BOTTLE, BASE_STAMP) == Some(stamp))
+        .map(|b| SavedBase {
+            components: b
+                .config
+                .get(SECTION_BOTTLE, BASE_COMPONENTS)
+                .unwrap_or_default()
+                .split(',')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect(),
+            name: b.name,
+        })
+        .collect()
+}
+
+/// The base holding exactly `want`, else the one holding the most of it
+/// (and nothing else) to build on.
+fn pick_base<'a>(
+    bases: &'a [SavedBase],
+    want: &[String],
+) -> (Option<&'a SavedBase>, Option<&'a SavedBase>) {
+    let want: BTreeSet<String> = want.iter().cloned().collect();
+    let exact = bases.iter().find(|b| b.components == want);
+    let seed = bases
+        .iter()
+        .filter(|b| !b.components.is_empty() && b.components.is_subset(&want))
+        .max_by_key(|b| b.components.len());
+    (exact, seed)
+}
+
+/// Makes sure a base with `options` exists for this runtime, then clones it.
+fn from_base(
+    launcher: &Launcher,
+    catalog: &Catalog,
+    new: &NewBottle,
+    runtime: &WineRuntime,
+    options: &[String],
+    progress: &mut dyn FnMut(Progress),
+) -> std::result::Result<(Bottle, Vec<String>), BuildFailure> {
+    let arch = new.template.arch;
+    let recipes = plan(catalog, arch, options)?;
+    let ids: Vec<String> = recipes.iter().map(|r| r.id.clone()).collect();
+    let root = launcher.store.primary_root().join(BASE_DIR);
+    fs::create_dir_all(&root).at(&root)?;
+    let store = BottleStore::new(vec![root.clone()]);
+    let base_launcher = Launcher::new(launcher.settings, &store, launcher.runtimes);
+    // Held until the clone is done, so a rebuild cannot pull the base away.
+    let _lock = BottleLock::acquire_within(&root, BUILD_WAIT)?;
+
+    let stamp = base_stamp(runtime, arch);
+    let key = base_key(runtime, arch, &ids);
+    let bases = existing_bases(&store, &stamp);
+    let (exact, seed) = pick_base(&bases, &ids);
+    let base_name = match exact {
+        Some(b) => b.name.clone(),
+        None => {
+            match seed {
+                Some(s) => progress(Progress::Step(format!(
+                    "Building on a saved base: adding {} package(s) to what it already has",
+                    ids.len() - s.components.len()
+                ))),
+                None => progress(Progress::Step(format!(
+                    "Preparing Windows packages for runtime '{}' (first time only; this takes several minutes)",
+                    runtime.name
+                ))),
+            }
+            build(
+                &base_launcher,
+                catalog,
+                &key,
+                runtime,
+                arch,
+                &recipes,
+                seed,
+                &stamp,
+                progress,
+            )?;
+            key.clone()
+        }
+    };
+    prune(&store, runtime, &stamp, &base_name);
 
     progress(Progress::Step(format!("Creating bottle '{}'", new.name)));
     let dest = launcher.store.create_dir(new.name)?;
-    let result = clone_base(launcher, new, runtime, &base, &dest);
+    let result = clone_base(launcher, new, runtime, &root.join(&base_name), &dest);
     if result.is_err() {
         let _ = launcher.shut_down(new.name, true);
         let _ = fs::remove_dir_all(&dest);
@@ -247,8 +632,31 @@ fn from_base(
     Ok((result?, ids))
 }
 
+/// Removes saved bases for this runtime that an older layout or an older
+/// build of the runtime left behind; they can never be used again.
+fn prune(store: &BottleStore, runtime: &WineRuntime, stamp: &str, keep: &str) {
+    let Ok(bases) = store.list() else { return };
+    for b in bases {
+        if b.name == keep || b.name.ends_with(".building") {
+            continue;
+        }
+        let theirs = b.config.get(SECTION_BOTTLE, BASE_STAMP);
+        let this_revision = |s: &str| s.split(' ').next() == Some(&BASE_REVISION.to_string());
+        let stale = match theirs {
+            None => true,
+            Some(t) if !this_revision(t) => true,
+            // Same layout but another build of the same runtime.
+            Some(t) => t != stamp && b.runtime_name() == Some(runtime.name.as_str()),
+        };
+        if stale {
+            let _ = fs::remove_dir_all(&b.path);
+        }
+    }
+}
+
 /// Builds `<key>` under a temporary name and renames it into place, so a
-/// half-built base is never cloned.
+/// half-built base is never cloned. With a `seed`, starts from a copy of it
+/// and installs only what it lacks.
 #[allow(clippy::too_many_arguments)]
 fn build(
     launcher: &Launcher,
@@ -257,9 +665,10 @@ fn build(
     runtime: &WineRuntime,
     arch: WineArch,
     recipes: &[Recipe],
+    seed: Option<&SavedBase>,
     stamp: &str,
     progress: &mut dyn FnMut(Progress),
-) -> Result<()> {
+) -> std::result::Result<(), BuildFailure> {
     let root = launcher.store.primary_root();
     let temp_name = format!("{key}.building");
     let temp = root.join(&temp_name);
@@ -270,35 +679,64 @@ fn build(
             fs::remove_dir_all(old).at(old)?;
         }
     }
-    let template = template::find(match arch {
-        WineArch::Win64 => "win10_64",
-        WineArch::Win32 => "win10",
-    })?;
-    let timeout = if recipes.iter().any(|r| r.id == "dotnet48") {
-        DOTNET_STEP_TIMEOUT
-    } else {
-        VC_STEP_TIMEOUT
-    };
-    launcher.create_prefix(&temp_name, template, Some(&runtime.name), None, None)?;
-    let built = (|| {
+    let have: BTreeSet<&str> = seed
+        .map(|s| s.components.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let todo: Vec<Recipe> = recipes
+        .iter()
+        .filter(|r| !have.contains(r.id.as_str()))
+        .cloned()
+        .collect();
+    match seed {
+        Some(s) => {
+            clone_tree(&root.join(&s.name), &temp)?;
+            let _ = fs::remove_file(temp.join(LOCK_FILE));
+            let _ = fs::remove_dir_all(temp.join("desktopdata"));
+        }
+        None => {
+            let template = template::find(match arch {
+                WineArch::Win64 => "win10_64",
+                WineArch::Win32 => "win10",
+            })?;
+            launcher.create_prefix(&temp_name, template, Some(&runtime.name), None, None)?;
+        }
+    }
+    let built = (|| -> std::result::Result<(), BuildFailure> {
         let mut b = launcher.store.open(Some(&temp_name))?;
         // Installers must not pull graphics add-ons into the base.
         b.set_flag(FLAG_AUTO_GRAPHICS, Some(false));
         b.save()?;
-        let installer = Installer {
+        // Fetch everything at once; each step then finds its installer cached.
+        Installer {
             launcher,
             catalog,
-            step_timeout: Some(timeout),
-        };
-        installer.install_components(&temp_name, recipes, progress)?;
+            step_timeout: None,
+        }
+        .prefetch(&todo, progress);
+        for r in &todo {
+            let installer = Installer {
+                launcher,
+                catalog,
+                step_timeout: Some(timeout_for(&r.id)),
+            };
+            installer
+                .install_components(&temp_name, std::slice::from_ref(r), progress)
+                .map_err(|error| BuildFailure {
+                    recipe: Some(r.id.clone()),
+                    error,
+                })?;
+        }
         launcher.shut_down(&temp_name, false)?;
         let mut b = launcher.store.open(Some(&temp_name))?;
         b.set_bottle_value(BASE_STAMP, stamp);
-        b.save()
+        let ids: Vec<&str> = recipes.iter().map(|r| r.id.as_str()).collect();
+        b.set_bottle_value(BASE_COMPONENTS, &ids.join(","));
+        b.save()?;
+        Ok(())
     })();
     // Nothing may still be writing when the directory moves or goes.
     let _ = launcher.shut_down(&temp_name, true);
-    let result = built.and_then(|()| fs::rename(&temp, &done).at(&temp));
+    let result = built.and_then(|()| fs::rename(&temp, &done).at(&temp).map_err(Into::into));
     if result.is_err() {
         let _ = fs::remove_dir_all(&temp);
     }
@@ -321,6 +759,7 @@ fn clone_base(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     b.config.remove(SECTION_BOTTLE, BASE_STAMP);
+    b.config.remove(SECTION_BOTTLE, BASE_COMPONENTS);
     b.set_bottle_value("BottleID", &new_bottle_id_now());
     b.set_bottle_value("Created", &now.to_string());
     b.set_bottle_value("Template", new.template.id);
@@ -396,8 +835,22 @@ esac\nexit 0\n"
         runtimes.set_discovery(false);
         runtimes.add("rt", &rt).unwrap();
         let settings = Settings::load(&user).unwrap();
+        // The real 2010 recipes pin a checksum a stub file cannot have.
+        fs::create_dir_all(user.join("recipes")).unwrap();
+        for (id, file) in [
+            ("vcrun2010", "vcredist_2010_x86.exe"),
+            ("vcrun2010-x64", "vcredist_2010_x64.exe"),
+        ] {
+            fs::write(
+                user.join("recipes").join(format!("{id}.toml")),
+                format!(
+                    "id = \"{id}\"\nname = \"{id}\"\n[installer]\nurl = \"https://example.invalid/{file}\"\nfile_name = \"{file}\"\nargs = [\"/q\"]\n"
+                ),
+            )
+            .unwrap();
+        }
         let catalog = Catalog::load(&user);
-        for id in ["vcrun2022", "vcrun2022-x86"] {
+        for id in ["vcrun2022", "vcrun2022-x86", "vcrun2010", "vcrun2010-x64"] {
             let spec = catalog.get(id).unwrap().installer.clone().unwrap();
             let cached = settings
                 .cache_dir()
@@ -417,7 +870,7 @@ esac\nexit 0\n"
     }
 
     impl Env {
-        fn create(&self, name: &str, template: &str, visual_cpp: bool) -> Result<Created> {
+        fn create(&self, name: &str, template: &str, options: &[&str]) -> Result<Created> {
             let launcher = Launcher::new(&self.settings, &self.store, &self.runtimes);
             create_bottle(
                 &launcher,
@@ -428,10 +881,7 @@ esac\nexit 0\n"
                     runtime: Some("rt"),
                     description: Some("games"),
                 },
-                Dependencies {
-                    visual_cpp,
-                    dotnet48: false,
-                },
+                Dependencies::from_ids(&options.iter().map(|o| o.to_string()).collect::<Vec<_>>()),
                 &mut |_| {},
             )
         }
@@ -460,8 +910,8 @@ esac\nexit 0\n"
     #[test]
     fn base_is_built_once_and_cloned() {
         let e = setup();
-        let one = e.create("one", "win10_64", true).unwrap();
-        let two = e.create("two", "win7_64", true).unwrap();
+        let one = e.create("one", "win10_64", &["vc2015"]).unwrap();
+        let two = e.create("two", "win7_64", &["vc2015"]).unwrap();
         assert!(one.warnings.is_empty(), "{:?}", one.warnings);
         assert_eq!(one.installed, ["vcrun2022-x86", "vcrun2022"]);
         assert_eq!((e.calls("|wineboot"), e.calls("vc_redist")), (1, 2));
@@ -493,7 +943,7 @@ esac\nexit 0\n"
     #[test]
     fn microsofts_dlls_replace_wines_and_are_preferred() {
         let e = setup();
-        let b = e.create("one", "win10_64", true).unwrap().bottle;
+        let b = e.create("one", "win10_64", &["vc2015"]).unwrap().bottle;
         let system32 = b.drive_c().join("windows/system32");
         let read = |f: &str| fs::read_to_string(system32.join(f)).unwrap();
         assert_eq!(read("msvcp140.dll"), "native\n");
@@ -508,7 +958,7 @@ esac\nexit 0\n"
     #[test]
     fn a_changed_runtime_rebuilds_the_base() {
         let e = setup();
-        e.create("one", "win10_64", true).unwrap();
+        e.create("one", "win10_64", &["vc2015"]).unwrap();
         let server = e.t.path().join("rt/bin/wineserver");
         fs::File::options()
             .write(true)
@@ -516,7 +966,7 @@ esac\nexit 0\n"
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
-        e.create("two", "win10_64", true).unwrap();
+        e.create("two", "win10_64", &["vc2015"]).unwrap();
         assert_eq!(e.calls("|wineboot"), 2);
     }
 
@@ -525,7 +975,7 @@ esac\nexit 0\n"
         let e = setup();
         let fail = e.t.path().join("fail-vc_redist.x64.exe");
         fs::write(&fail, "").unwrap();
-        let made = e.create("one", "win10_64", true).unwrap();
+        let made = e.create("one", "win10_64", &["vc2015"]).unwrap();
         assert!(made.installed.is_empty());
         assert!(
             made.warnings[0].contains("Visual C++"),
@@ -542,14 +992,14 @@ esac\nexit 0\n"
         assert!(left.is_empty(), "{left:?}");
 
         fs::remove_file(&fail).unwrap();
-        let made = e.create("two", "win10_64", true).unwrap();
+        let made = e.create("two", "win10_64", &["vc2015"]).unwrap();
         assert!(made.warnings.is_empty() && installed(&made.bottle, "vc_redist.x64.exe"));
     }
 
     #[test]
     fn nothing_of_microsofts_is_installed_without_acceptance() {
         let e = setup();
-        let made = e.create("one", "win10_64", false).unwrap();
+        let made = e.create("one", "win10_64", &[]).unwrap();
         assert!(made.installed.is_empty() && made.warnings.is_empty());
         assert_eq!(e.calls("vc_redist"), 0);
         assert!(!Path::new(&e.base()).exists());
@@ -562,41 +1012,178 @@ esac\nexit 0\n"
     }
 
     #[test]
-    fn win32_bases_hold_only_the_x86_runtime() {
-        let e = setup();
-        let c = |arch| -> Vec<String> {
-            components(&e.catalog, arch, true)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.id)
-                .collect()
-        };
-        assert_eq!(
-            c(WineArch::Win32),
-            ["vcrun2022-x86", "dotnet40", "dotnet48"]
-        );
-        assert_eq!(
-            c(WineArch::Win64),
-            ["vcrun2022-x86", "vcrun2022", "dotnet40", "dotnet48"]
-        );
-    }
-
-    #[test]
     fn a_runtime_without_mono_does_not_stop_at_its_download_prompt() {
         let e = setup();
         fs::remove_dir_all(e.t.path().join("rt/share/wine/mono")).unwrap();
-        e.create("one", "win10_64", false).unwrap();
+        e.create("one", "win10_64", &[]).unwrap();
         assert_eq!(e.calls("mscoree=|wineboot"), 1);
     }
 
     #[test]
     fn a_taken_name_is_refused_before_building() {
         let e = setup();
-        e.create("one", "win10_64", false).unwrap();
+        e.create("one", "win10_64", &[]).unwrap();
         assert!(matches!(
-            e.create("one", "win10_64", true),
+            e.create("one", "win10_64", &["vc2015"]),
             Err(Error::BottleExists(_))
         ));
         assert!(!e.base().exists());
+    }
+
+    fn ids(recipes: Vec<Recipe>) -> Vec<String> {
+        recipes.into_iter().map(|r| r.id).collect()
+    }
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|o| o.to_string()).collect()
+    }
+
+    #[test]
+    fn options_install_in_order_with_their_dependencies_once() {
+        let e = setup();
+        let want = opts(&["xna40", "vc2010", "dotnet48"]);
+        assert_eq!(
+            ids(plan(&e.catalog, WineArch::Win64, &want).unwrap()),
+            [
+                "vcrun2010",
+                "vcrun2010-x64",
+                "vcrun2022-x86",
+                "dotnet40",
+                "dotnet48",
+                "xna40"
+            ]
+        );
+        // 32-bit bottles get no 64-bit packages.
+        assert_eq!(
+            ids(plan(&e.catalog, WineArch::Win32, &want).unwrap()),
+            [
+                "vcrun2010",
+                "vcrun2022-x86",
+                "dotnet40",
+                "dotnet48",
+                "xna40"
+            ]
+        );
+        assert!(plan(&e.catalog, WineArch::Win64, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn options_parse_and_every_one_has_a_recipe() {
+        assert_eq!(parse_options("recommended").unwrap(), recommended());
+        assert_eq!(parse_options("all").unwrap().len(), OPTIONS.len());
+        assert!(parse_options("none").unwrap().is_empty());
+        // Order and repeats do not matter.
+        assert_eq!(
+            parse_options("openal, vc2015 ;openal").unwrap(),
+            ["vc2015", "openal"]
+        );
+        let e = parse_options("vc2015,nope").unwrap_err().to_string();
+        assert!(e.contains("unknown option 'nope'"), "{e}");
+        let catalog = Catalog::load(tempfile::tempdir().unwrap().path());
+        for o in OPTIONS {
+            for arch in [WineArch::Win32, WineArch::Win64] {
+                assert!(
+                    plan(&catalog, arch, &[o.id.to_string()]).is_ok(),
+                    "{} {arch:?}",
+                    o.id
+                );
+            }
+        }
+        assert!(!Dependencies::from_ids(&opts(&["openal"])).needs_terms());
+        assert!(Dependencies::from_ids(&opts(&["vc2008"])).needs_terms());
+        assert!(!Dependencies::none().needs_terms());
+    }
+
+    #[test]
+    fn adding_an_option_builds_on_the_saved_base() {
+        let e = setup();
+        e.create("one", "win10_64", &["vc2015"]).unwrap();
+        assert_eq!((e.calls("|wineboot"), e.calls("vc_redist")), (1, 2));
+
+        let two = e.create("two", "win10_64", &["vc2015", "vc2010"]).unwrap();
+        assert!(two.warnings.is_empty(), "{:?}", two.warnings);
+        assert_eq!(
+            two.installed,
+            ["vcrun2022-x86", "vcrun2022", "vcrun2010", "vcrun2010-x64"]
+        );
+        // No new prefix and no second Visual C++ 2015: only 2010 was added.
+        assert_eq!(e.calls("|wineboot"), 1);
+        assert_eq!(e.calls("vc_redist"), 2);
+        assert_eq!(e.calls("vcredist_2010"), 2);
+        for f in [
+            "vc_redist.x64.exe",
+            "vcredist_2010_x86.exe",
+            "vcredist_2010_x64.exe",
+        ] {
+            assert!(installed(&two.bottle, f), "{f}");
+        }
+        // Both combinations are now saved, so either is a plain copy.
+        let saved = fs::read_dir(e.base())
+            .unwrap()
+            .filter(|d| d.as_ref().unwrap().file_name() != LOCK_FILE)
+            .count();
+        assert_eq!(saved, 2);
+        e.create("three", "win10_64", &["vc2015", "vc2010"])
+            .unwrap();
+        assert_eq!(e.calls("vcredist_2010"), 2);
+    }
+
+    #[test]
+    fn only_the_option_that_fails_is_dropped() {
+        let e = setup();
+        fs::write(e.t.path().join("fail-vcredist_2010_x64.exe"), "").unwrap();
+        let made = e.create("one", "win10_64", &["vc2015", "vc2010"]).unwrap();
+        assert_eq!(made.warnings.len(), 1, "{:?}", made.warnings);
+        assert!(
+            made.warnings[0].contains("Visual C++ 2010"),
+            "{:?}",
+            made.warnings
+        );
+        // Visual C++ 2015 was kept.
+        assert_eq!(made.installed, ["vcrun2022-x86", "vcrun2022"]);
+        assert!(installed(&made.bottle, "vc_redist.x64.exe"));
+        assert!(!installed(&made.bottle, "vcredist_2010_x64.exe"));
+    }
+
+    #[test]
+    fn readiness_says_how_much_work_a_bottle_will_be() {
+        let e = setup();
+        let launcher = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let t = template::find("win10_64").unwrap();
+        let ready = |o: &[&str]| readiness(&launcher, &e.catalog, t, Some("rt"), &opts(o)).unwrap();
+        assert_eq!(ready(&[]), Readiness::Plain);
+        assert_eq!(ready(&["vc2015"]), Readiness::Build { count: 2 });
+        e.create("one", "win10_64", &["vc2015"]).unwrap();
+        assert_eq!(ready(&["vc2015"]), Readiness::Ready);
+        assert_eq!(ready(&["vc2015", "vc2010"]), Readiness::Extend { add: 2 });
+        assert_eq!(ready(&["vc2010"]), Readiness::Build { count: 2 });
+    }
+
+    #[test]
+    fn bases_from_an_older_layout_are_cleared_away() {
+        let e = setup();
+        e.create("one", "win10_64", &["vc2015"]).unwrap();
+        let old = fs::read_dir(e.base())
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .find(|p| p.is_dir())
+            .unwrap();
+        let mut b = Bottle::open("old", &old).unwrap();
+        b.set_bottle_value(BASE_STAMP, "3 something old");
+        b.save().unwrap();
+        e.create("two", "win10_64", &["vc2015", "vc2010"]).unwrap();
+        assert!(!old.exists(), "the old base should be gone");
+    }
+
+    #[test]
+    fn the_chosen_options_are_remembered() {
+        let e = setup();
+        assert_eq!(saved_selection(&e.settings), None);
+        save_selection(&e.settings, &opts(&["openal", "vc2008"])).unwrap();
+        let fresh = Settings::load(&e.settings.user_dir).unwrap();
+        assert_eq!(saved_selection(&fresh), Some(opts(&["vc2008", "openal"])));
+        save_selection(&e.settings, &[]).unwrap();
+        let fresh = Settings::load(&e.settings.user_dir).unwrap();
+        assert_eq!(saved_selection(&fresh), Some(vec![]));
     }
 }

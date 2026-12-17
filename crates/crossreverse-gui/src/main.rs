@@ -10,7 +10,7 @@ mod library;
 mod tasks;
 mod theme;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -219,8 +219,10 @@ struct NewBottleForm {
     template: String,
     runtime: String,
     description: String,
-    visual_cpp: bool,
-    dotnet48: bool,
+    /// Ids of the packages to come with the bottle (see `base::OPTIONS`).
+    options: BTreeSet<String>,
+    /// What the current choice costs, and the choice it was worked out for.
+    readiness: Option<(String, base::Readiness)>,
 }
 
 struct RunForm {
@@ -478,10 +480,7 @@ impl App {
             app.spawn("Update recipes", |_, _| Err("no recipe feed is set".into()));
         }
         if std::env::var_os("CROSSREVERSE_GUI_DIALOG").is_some() {
-            app.new_bottle = Some(NewBottleForm {
-                template: app.ctx.settings.default_template().to_string(),
-                ..Default::default()
-            });
+            app.new_bottle = Some(app.new_bottle_form());
         }
         if let Ok(sel) = std::env::var("CROSSREVERSE_GUI_RECIPE") {
             app.install.new_name = app
@@ -700,7 +699,18 @@ impl App {
     fn new_bottle_form(&self) -> NewBottleForm {
         NewBottleForm {
             template: self.ctx.settings.default_template().to_string(),
-            visual_cpp: base::terms_accepted(&self.ctx.settings),
+            // What was chosen last time, else Visual C++ for someone who
+            // has already accepted Microsoft's terms.
+            options: base::saved_selection(&self.ctx.settings)
+                .unwrap_or_else(|| {
+                    if base::terms_accepted(&self.ctx.settings) {
+                        base::Dependencies::visual_cpp().options
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .into_iter()
+                .collect(),
             ..Default::default()
         }
     }
@@ -3267,24 +3277,144 @@ impl App {
                 theme::form_row(ui, "Description", Some("Optional"), |ui| {
                     theme::text_field(ui, &mut form.description, "", 260.0);
                 });
-                theme::form_row(ui, "Include", Some("Wine Mono is built in"), |ui| {
-                    ui.vertical(|ui| {
-                        ui.checkbox(&mut form.visual_cpp, "Visual C++ 2015–2022");
-                        ui.add_enabled(
-                            form.visual_cpp,
-                            egui::Checkbox::new(&mut form.dotnet48, ".NET Framework 4.8"),
-                        )
-                        .on_hover_text("Slow to install, and turns Wine Mono off");
-                        ui.hyperlink_to(
-                            "Ticking these accepts Microsoft's license terms",
-                            if form.dotnet48 {
-                                base::DOTNET_TERMS_URL
-                            } else {
-                                base::VC_TERMS_URL
-                            },
-                        );
-                    });
+                // The packages get the dialog's full width, in two columns.
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Include").strong());
+                    theme::muted(ui, "Wine Mono is built in");
                 });
+                {
+                    {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Recommended").clicked() {
+                                form.options = base::recommended().into_iter().collect();
+                            }
+                            if ui.small_button("All").clicked() {
+                                form.options =
+                                    base::OPTIONS.iter().map(|o| o.id.to_string()).collect();
+                            }
+                            if ui.small_button("None").clicked() {
+                                form.options.clear();
+                            }
+                        });
+                        let arch = template::find(&form.template)
+                            .map(|t| t.arch)
+                            .unwrap_or(crossreverse_core::bottle::WineArch::Win64);
+                        // Two columns, one line each; the hint is the tooltip.
+                        egui::Grid::new("nb-options")
+                            .num_columns(2)
+                            .spacing([28.0, 2.0])
+                            .show(ui, |ui| {
+                                for (i, o) in base::OPTIONS.iter().enumerate() {
+                                    let mut on = form.options.contains(o.id);
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut on, o.label).on_hover_text(o.hint);
+                                        if base::option_downloaded(
+                                            &self.ctx.settings,
+                                            &self.catalog,
+                                            arch,
+                                            o.id,
+                                        ) {
+                                            theme::muted(ui, "· downloaded");
+                                        }
+                                    });
+                                    if on {
+                                        form.options.insert(o.id.to_string());
+                                    } else {
+                                        form.options.remove(o.id);
+                                    }
+                                    if i % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        if ["dotnet40", "dotnet48", "xna40"]
+                            .iter()
+                            .any(|id| form.options.contains(*id))
+                        {
+                            theme::muted(
+                                ui,
+                                "Wine Mono is turned off in this bottle (.NET replaces it).",
+                            );
+                        }
+                        // What this choice will cost, worked out when it changes.
+                        let chosen: Vec<String> = form.options.iter().cloned().collect();
+                        let key =
+                            format!("{}|{}|{}", chosen.join(","), form.template, form.runtime);
+                        if form.readiness.as_ref().map(|r| &r.0) != Some(&key) {
+                            let launcher = Launcher::new(
+                                &self.ctx.settings,
+                                &self.ctx.store,
+                                &self.ctx.runtimes,
+                            );
+                            form.readiness = template::find(&form.template)
+                                .ok()
+                                .and_then(|t| {
+                                    base::readiness(
+                                        &launcher,
+                                        &self.catalog,
+                                        t,
+                                        (!form.runtime.is_empty()).then_some(form.runtime.as_str()),
+                                        &chosen,
+                                    )
+                                    .ok()
+                                })
+                                .map(|r| (key, r));
+                        }
+                        if let Some((_, r)) = &form.readiness {
+                            theme::muted(
+                                ui,
+                                &match r {
+                                    base::Readiness::Plain => {
+                                        "No extras: Wine sets up a plain bottle.".to_string()
+                                    }
+                                    base::Readiness::Ready => {
+                                        "Saved already: the bottle is ready in about a second."
+                                            .to_string()
+                                    }
+                                    base::Readiness::Extend { add } => format!(
+                                        "Builds on a saved set: {add} more to download and install."
+                                    ),
+                                    base::Readiness::Build { count } => format!(
+                                        "First time for this set: {count} to download and install (several minutes). After that, a second."
+                                    ),
+                                },
+                            );
+                        }
+                        // Microsoft's terms, for the packages that need them.
+                        let mut shown: Vec<&str> = Vec::new();
+                        let mut links = Vec::new();
+                        for o in base::OPTIONS
+                            .iter()
+                            .filter(|o| o.microsoft && form.options.contains(o.id))
+                        {
+                            if !shown.contains(&o.terms_url) {
+                                shown.push(o.terms_url);
+                                links.push(o);
+                            }
+                        }
+                        if !links.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::muted(
+                                    ui,
+                                    "Ticking Microsoft's packages accepts their terms:",
+                                );
+                                for o in links {
+                                    let short = if o.id.starts_with("vc") {
+                                        "Visual C++"
+                                    } else if o.id.starts_with("dotnet") {
+                                        ".NET"
+                                    } else if o.id.starts_with("directx") {
+                                        "DirectX"
+                                    } else {
+                                        "XNA"
+                                    };
+                                    ui.hyperlink_to(short, o.terms_url);
+                                }
+                            });
+                        }
+                    }
+                }
                 dialog_footer(ui, |ui| {
                     let ok = !form.name.trim().is_empty();
                     create |= ui
@@ -3302,10 +3432,8 @@ impl App {
                     form.runtime.clone(),
                     form.description.clone(),
                 );
-                let deps = base::Dependencies {
-                    visual_cpp: form.visual_cpp,
-                    dotnet48: form.visual_cpp && form.dotnet48,
-                };
+                let deps =
+                    base::Dependencies::from_ids(&form.options.iter().cloned().collect::<Vec<_>>());
                 self.selected = Some(name.clone());
                 self.view = View::Bottles;
                 self.bottle_open = false;
@@ -3313,9 +3441,11 @@ impl App {
                     let t = template::find(&tpl).map_err(|e| e.to_string())?;
                     log.line(format!("Initialising {} prefix…", t.description));
                     let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
-                    if deps.visual_cpp {
+                    if deps.needs_terms() {
                         base::accept_terms(&c.settings).map_err(|e| e.to_string())?;
                     }
+                    // The choice becomes the default for the next bottle.
+                    let _ = base::save_selection(&c.settings, &deps.options);
                     let new = base::NewBottle {
                         name: &name,
                         template: t,

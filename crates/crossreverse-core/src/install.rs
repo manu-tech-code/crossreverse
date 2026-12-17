@@ -138,16 +138,14 @@ pub(crate) fn url_key(url: &str) -> String {
         .collect()
 }
 
-/// Downloads `url` into `cache_dir/downloads/…` with curl (reusing a cached
-/// copy) and checks `sha256` when given. Returns the local file and the
-/// computed hash.
-pub fn fetch(
+/// Where a download of `url` is kept: the cache folder and the file name.
+/// Pinned downloads are keyed by their checksum, others by their URL.
+fn download_target(
     url: &str,
     sha256: Option<&str>,
     file_name: Option<&str>,
     cache_dir: &Path,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<(PathBuf, String)> {
+) -> (PathBuf, String) {
     let name = file_name.map(str::to_string).unwrap_or_else(|| {
         url.rsplit('/')
             .next()
@@ -167,6 +165,70 @@ pub fn fetch(
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| url_key(url)),
     );
+    (dir, name)
+}
+
+/// The cached copy of a download, if it has already been fetched.
+pub fn cached_path(
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    let (dir, name) = download_target(url, sha256, file_name, cache_dir);
+    let p = dir.join(name);
+    fs::metadata(&p)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0)?;
+    Some(p)
+}
+
+/// Copies `from` to `to`, as an APFS clone when the volume allows.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _ = fs::remove_file(to);
+    let cloned = Command::new("/bin/cp")
+        .arg("-c")
+        .arg(from)
+        .arg(to)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if cloned {
+        return Ok(());
+    }
+    fs::copy(from, to).map(|_| ())
+}
+
+/// Gets `url` into `cache_dir/downloads/…`: from the cache, or from a copy
+/// already on this Mac whose checksum matches (see [`crate::local`]), or
+/// downloaded with curl. Checks `sha256` when given. Returns the local file
+/// and the computed hash.
+pub fn fetch(
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String)> {
+    fetch_with(
+        &crate::local::LocalSearch::from_env(),
+        url,
+        sha256,
+        file_name,
+        cache_dir,
+        progress,
+    )
+}
+
+/// [`fetch`] with an explicit place to look for local copies.
+pub fn fetch_with(
+    local: &crate::local::LocalSearch,
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String)> {
+    let (dir, name) = download_target(url, sha256, file_name, cache_dir);
     fs::create_dir_all(&dir).at(&dir)?;
     let dest = dir.join(&name);
     if dest.is_file() {
@@ -176,6 +238,29 @@ pub fn fetch(
             return Ok((dest, got));
         }
         let _ = fs::remove_file(&dest);
+    }
+    // Only a pinned download can be matched against a file already here.
+    if let Some(want) = sha256 {
+        let url_name = url
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.split('?').next())
+            .unwrap_or("");
+        let mut names = vec![name.as_str()];
+        if !url_name.is_empty() && url_name != name {
+            names.push(url_name);
+        }
+        if let Some(found) = local.find(want, &names) {
+            let part = dir.join(format!("{name}.part"));
+            if copy_file(&found, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
+                progress(Progress::Info(format!(
+                    "Using {} from this Mac (checksum verified); no download needed",
+                    found.display()
+                )));
+                return Ok((dest, want.to_ascii_lowercase()));
+            }
+            let _ = fs::remove_file(&part);
+        }
     }
     progress(Progress::Step(format!("Downloading {name}")));
     let part = dir.join(format!("{name}.part"));
@@ -224,6 +309,52 @@ pub fn fetch(
     Ok((dest, got))
 }
 
+/// Gets several installers at once (a few at a time), so a bottle with many
+/// packages waits for the slowest download instead of the sum of them. Each
+/// is fetched exactly as [`fetch`] would; a failure here is only noted, since
+/// the install step fetches again and reports a real error then.
+pub fn prefetch(
+    items: &[(String, Option<String>, Option<String>)],
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) {
+    let local = crate::local::LocalSearch::from_env();
+    for chunk in items.chunks(4) {
+        let logs: Vec<Vec<Progress>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(url, sha, name)| {
+                    let local = &local;
+                    scope.spawn(move || {
+                        let mut log = Vec::new();
+                        let got = fetch_with(
+                            local,
+                            url,
+                            sha.as_deref(),
+                            name.as_deref(),
+                            cache_dir,
+                            &mut |p| log.push(p),
+                        );
+                        if let Err(e) = got {
+                            log.push(Progress::Warning(format!(
+                                "could not fetch {url} ahead of time ({e}); trying again when it is needed"
+                            )));
+                        }
+                        log
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for p in logs.into_iter().flatten() {
+            progress(p);
+        }
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -254,6 +385,23 @@ impl<'a> Installer<'a> {
             self.install_one(bottle, r, None, &mut report, progress)?;
         }
         Ok(())
+    }
+
+    /// Gets the installers of `recipes` at the same time ahead of installing
+    /// them one after another.
+    pub(crate) fn prefetch(&self, recipes: &[Recipe], progress: &mut dyn FnMut(Progress)) {
+        let items: Vec<_> = recipes
+            .iter()
+            .filter_map(|r| r.installer.as_ref())
+            .filter_map(|i| Some((i.url.clone()?, i.sha256.clone(), i.file_name.clone())))
+            .collect();
+        if items.len() > 1 {
+            progress(Progress::Step(format!(
+                "Getting {} installers at once",
+                items.len()
+            )));
+        }
+        prefetch(&items, &self.launcher.settings.cache_dir(), progress);
     }
 
     pub fn install(
@@ -343,6 +491,14 @@ impl<'a> Installer<'a> {
             }
         }
 
+        // Get every installer at once; the steps below then find them cached.
+        let wanted: Vec<Recipe> = plan
+            .iter()
+            .filter(|r| !(r.id == main.id && req.installer_file.is_some()))
+            .cloned()
+            .collect();
+        self.prefetch(&wanted, progress);
+
         // 2. Bottle.
         let bottle_name = match &req.target {
             Target::Existing(n) => self.launcher.store.open(Some(n))?.name,
@@ -365,10 +521,11 @@ impl<'a> Installer<'a> {
                     runtime: req.runtime.as_deref(),
                     description: Some(&main.name),
                 };
-                let deps = crate::base::Dependencies {
-                    // Only once the user has accepted Microsoft's terms.
-                    visual_cpp: crate::base::terms_accepted(self.launcher.settings),
-                    dotnet48: false,
+                // Only once the user has accepted Microsoft's terms.
+                let deps = if crate::base::terms_accepted(self.launcher.settings) {
+                    crate::base::Dependencies::visual_cpp()
+                } else {
+                    crate::base::Dependencies::none()
                 };
                 let created =
                     crate::base::create_bottle(self.launcher, self.catalog, &new, deps, progress)?;
@@ -904,6 +1061,75 @@ fn exit_status(code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installer_already_on_this_mac_is_reused_not_downloaded() {
+        let t = tempfile::tempdir().unwrap();
+        let (cache, mine) = (t.path().join("cache"), t.path().join("redist"));
+        fs::create_dir_all(&mine).unwrap();
+        let installer = mine.join("vcredist_x86.exe");
+        fs::write(&installer, "the real installer").unwrap();
+        let sha = sha256_file(&installer).unwrap();
+        let local = crate::local::LocalSearch {
+            spotlight: false,
+            dirs: vec![mine],
+        };
+        let mut said = Vec::new();
+        // The URL cannot be reached, so only a local copy can satisfy this.
+        let (file, got) = fetch_with(
+            &local,
+            "https://example.invalid/dl/vcredist_x86.exe",
+            Some(&sha),
+            Some("vcredist_2010_x86.exe"),
+            &cache,
+            &mut |p| said.push(p),
+        )
+        .unwrap();
+        assert_eq!(got, sha);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the real installer");
+        assert!(file.starts_with(&cache), "{file:?}");
+        assert!(
+            said.iter()
+                .any(|p| matches!(p, Progress::Info(m) if m.contains("no download needed"))),
+            "{said:?}"
+        );
+        // From then on it is the app's own cached copy.
+        assert_eq!(
+            cached_path(
+                "https://example.invalid/dl/vcredist_x86.exe",
+                Some(&sha),
+                Some("vcredist_2010_x86.exe"),
+                &cache
+            ),
+            Some(file)
+        );
+    }
+
+    #[test]
+    fn prefetch_fills_the_cache_for_several_installers_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (cache, mine) = (t.path().join("cache"), t.path().join("redist"));
+        fs::create_dir_all(&mine).unwrap();
+        let mut items = Vec::new();
+        for n in 0..6 {
+            let f = mine.join(format!("pkg{n}.exe"));
+            fs::write(&f, format!("package {n}")).unwrap();
+            items.push((
+                format!("https://example.invalid/pkg{n}.exe"),
+                Some(sha256_file(&f).unwrap()),
+                None,
+            ));
+        }
+        std::env::set_var("CROSSREVERSE_INSTALLER_DIRS", &mine);
+        prefetch(&items, &cache, &mut |_| {});
+        std::env::remove_var("CROSSREVERSE_INSTALLER_DIRS");
+        for (url, sha, _) in &items {
+            assert!(
+                cached_path(url, sha.as_deref(), None, &cache).is_some(),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn exit_codes_match_by_low_byte() {
