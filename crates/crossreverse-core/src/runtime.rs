@@ -613,15 +613,22 @@ impl RuntimeRegistry {
         Err(Error::RuntimeNotFound(name.to_string()))
     }
 
-    /// The named runtime, else the configured default, else the first usable.
+    /// The named runtime, else the configured default, else the best usable
+    /// one: a runtime with Apple's D3DMetal (the Game Porting Toolkit) when
+    /// there is one, since it runs most Windows games far better than a plain
+    /// Wine, and otherwise the first. A Wine shipped inside the app is listed
+    /// first so the app works alone, but it does not outrank the Toolkit.
+    /// `crossreverse runtime default NAME` overrides this.
     pub fn resolve(&self, name: Option<&str>, default: Option<&str>) -> Result<WineRuntime> {
         if let Some(n) = name.or(default) {
             return self.get(n);
         }
-        self.list()
-            .into_iter()
-            .find_map(|r| r.ok())
-            .ok_or(Error::NoRuntime)
+        let mut usable = self.list().into_iter().flatten();
+        let first = usable.next().ok_or(Error::NoRuntime)?;
+        if first.has_d3dmetal {
+            return Ok(first);
+        }
+        Ok(usable.find(|r| r.has_d3dmetal).unwrap_or(first))
     }
 
     /// The first usable runtime that can emulate classic display modes
@@ -998,6 +1005,35 @@ mod tests {
         off.set_discovery(false);
         assert!(off.components().is_empty());
         std::env::remove_var("CROSSREVERSE_BUNDLED_COMPONENTS");
+    }
+
+    #[test]
+    fn unnamed_runtime_prefers_d3dmetal_over_a_plain_wine() {
+        let t = tempfile::tempdir().unwrap();
+        let plain = t.path().join("plain");
+        let toolkit = t.path().join("toolkit");
+        fake_runtime(&plain, &["wine", "wineserver"], &[], &[]);
+        fake_runtime(
+            &toolkit,
+            &["wine64", "wineserver"],
+            &[],
+            &["lib/external/D3DMetal.framework"],
+        );
+        let mut reg = RuntimeRegistry::load(t.path()).unwrap();
+        reg.set_discovery(false);
+        // The plain Wine is registered first (as a bundled Wine is listed).
+        reg.add("plain", &plain).unwrap();
+        assert_eq!(reg.resolve(None, None).unwrap().name, "plain");
+        reg.add("toolkit", &toolkit).unwrap();
+        let rt = reg.resolve(None, None).unwrap();
+        assert!(rt.has_d3dmetal);
+        assert_eq!(rt.name, "toolkit");
+        // An explicit default or name still wins.
+        assert_eq!(reg.resolve(None, Some("plain")).unwrap().name, "plain");
+        assert_eq!(
+            reg.resolve(Some("plain"), Some("toolkit")).unwrap().name,
+            "plain"
+        );
     }
 
     #[test]
