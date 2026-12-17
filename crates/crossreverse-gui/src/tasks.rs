@@ -4,7 +4,7 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use crossreverse_core::install::Progress;
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
+use eframe::egui::{self, RichText};
 
 use crate::theme::{self, icon, Palette};
 
@@ -174,90 +174,84 @@ impl Tasks {
             .map(|t| (t.state(), t.title.clone(), t.detail()))
     }
 
+    /// The activity list in the sidebar: one compact entry per job. A failed
+    /// job shows everything it explained, a finished one its last few lines.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let p = Palette::of(ui);
-        egui::ScrollArea::vertical()
-            .id_salt("tasks")
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.tasks.is_empty() {
-                    theme::muted(
-                        ui,
-                        "Nothing yet. Long jobs (bottle creation, installs, downloads) show their progress here.",
-                    );
+        if self.tasks.is_empty() {
+            theme::hint(
+                ui,
+                "Nothing yet. Long jobs (bottle creation, installs, downloads) show their progress here.",
+            );
+        }
+        for t in &self.tasks {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(16.0, 20.0), egui::Sense::hover());
+                match t.state() {
+                    TaskState::Running => {
+                        ui.put(
+                            egui::Rect::from_center_size(r.center(), egui::Vec2::splat(13.0)),
+                            egui::Spinner::new().size(13.0).color(p.link),
+                        );
+                    }
+                    TaskState::Done => {
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon::CHECK,
+                            egui::FontId::proportional(14.0),
+                            p.success,
+                        );
+                    }
+                    TaskState::Failed => {
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon::X,
+                            egui::FontId::proportional(14.0),
+                            p.danger,
+                        );
+                    }
                 }
-                for t in &self.tasks {
-                    Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                match t.state() {
-                                    TaskState::Running => {
-                                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                                    }
-                                    TaskState::Done => {
-                                        ui.label(
-                                            RichText::new(icon::CHECK_CIRCLE)
-                                                .size(16.0)
-                                                .color(p.success),
-                                        );
-                                    }
-                                    TaskState::Failed => {
-                                        ui.label(
-                                            RichText::new(icon::X_CIRCLE)
-                                                .size(16.0)
-                                                .color(p.danger),
-                                        );
-                                    }
-                                }
-                                ui.label(theme::strong(&t.title));
-                                let color = if t.state() == TaskState::Failed {
-                                    p.danger
-                                } else {
-                                    p.text_muted
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(t.detail()).color(color))
-                                        .truncate(),
-                                );
-                            });
-                            if t.result.is_some() && !t.lines.is_empty() {
-                                // A failure shows everything it explained;
-                                // a success just its last few lines.
-                                let keep = if t.state() == TaskState::Failed { 14 } else { 4 };
-                                for l in t.lines.iter().rev().take(keep).rev() {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(26.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(l)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(p.text_faint),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                }
-                            }
-                            if let (Some(log), true) = (&t.log, t.state() == TaskState::Failed) {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(26.0);
-                                    if ui.small_button("Open log").clicked() {
-                                        let _ = std::process::Command::new("/usr/bin/open")
-                                            .arg(log)
-                                            .spawn();
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(2.0);
-                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(theme::strong(&t.title)).wrap());
+                    let detail = t.detail();
+                    if !detail.is_empty() {
+                        let color = if t.state() == TaskState::Failed {
+                            p.danger
+                        } else {
+                            p.text_muted
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).size(13.0).color(color)).wrap(),
+                        );
+                    }
+                    if t.result.is_some() && !t.lines.is_empty() {
+                        let keep = if t.state() == TaskState::Failed {
+                            14
+                        } else {
+                            0
+                        };
+                        for l in t.lines.iter().rev().take(keep).rev() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(l).monospace().size(11.5).color(p.text_faint),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                    if let (Some(log), true) = (&t.log, t.state() == TaskState::Failed) {
+                        if theme::button(ui, theme::Kind::Ghost, None, "Open log").clicked() {
+                            let _ = std::process::Command::new("/usr/bin/open").arg(log).spawn();
+                        }
+                    }
+                });
             });
+            ui.add_space(4.0);
+        }
     }
 }
