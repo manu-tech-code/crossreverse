@@ -173,14 +173,73 @@ fn placeholder_dirs(rt_root: &Path, bottle: &Bottle) -> Vec<(PathBuf, PathBuf)> 
     }
 }
 
+/// Lower-cased names of the files Windows setup places somewhere other than
+/// directly in `system32` or `syswow64`: their subfolders (WMI, PowerShell),
+/// .NET tools, WordPad, ADO and so on.
+fn files_outside_system_dirs(drive_c: &Path) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let windows = drive_c.join("windows");
+    let system = ["system32", "syswow64"].map(|d| windows.join(d));
+    // Side-by-side copies share names with system files, so they don't count.
+    let skip = windows.join("winsxs");
+    let mut dirs = vec![windows.clone()];
+    for programs in ["Program Files", "Program Files (x86)"] {
+        for folder in [
+            "Common Files",
+            "Windows NT",
+            "Windows Media Player",
+            "Internet Explorer",
+        ] {
+            dirs.push(drive_c.join(programs).join(folder));
+        }
+    }
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if e.path() != skip {
+                        dirs.push(e.path());
+                    }
+                }
+                Ok(_) if !system.contains(&dir) => {
+                    names.insert(e.file_name().to_string_lossy().to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+/// Lower-cased names the runtime's `wine.inf` says setup must not create
+/// (`11,,name,-`), in `system32` or, with `wow64`, in `syswow64`.
+fn excluded_by_setup(rt_root: &Path, wow64: bool) -> std::collections::HashSet<String> {
+    let inf = fs::read(rt_root.join("share/wine/wine.inf")).unwrap_or_default();
+    let mut section = String::new();
+    let mut names = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&inf).lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.to_ascii_lowercase();
+        } else if section == "[fakedlls]" || (wow64 && section == "[fakedllswow64]") {
+            if let Some(name) = line.strip_prefix("11,,").and_then(|l| l.strip_suffix(",-")) {
+                names.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    names
+}
+
 /// DLL placeholders the runtime provides that are missing in the bottle.
 pub fn missing_placeholders(rt_root: &Path, bottle: &Bottle) -> Vec<String> {
     let mut out = Vec::new();
+    let elsewhere = files_outside_system_dirs(&bottle.drive_c());
     for (src, dest) in placeholder_dirs(rt_root, bottle) {
         if !dest.is_dir() {
             continue;
         }
         let Ok(rd) = fs::read_dir(&src) else { continue };
+        let excluded = excluded_by_setup(rt_root, dest.ends_with("syswow64"));
         let present: std::collections::HashSet<String> = fs::read_dir(&dest)
             .map(|r| {
                 r.filter_map(|e| e.ok())
@@ -193,7 +252,10 @@ pub fn missing_placeholders(rt_root: &Path, bottle: &Bottle) -> Vec<String> {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| {
                 let l = n.to_ascii_lowercase();
-                (l.ends_with(".dll") || l.ends_with(".exe")) && !present.contains(&l)
+                (l.ends_with(".dll") || l.ends_with(".exe"))
+                    && !present.contains(&l)
+                    && !elsewhere.contains(&l)
+                    && !excluded.contains(&l)
             })
             .collect();
         names.sort();
@@ -486,21 +548,50 @@ mod tests {
         let rt = t.path().join("rt");
         fs::create_dir_all(rt.join("lib/wine/x86_64-windows")).unwrap();
         fs::create_dir_all(rt.join("lib/wine/i386-windows")).unwrap();
-        for f in ["kernel32.dll", "ntdll.dll", "notepad.exe", "readme.txt"] {
+        for f in [
+            "kernel32.dll",
+            "ntdll.dll",
+            "notepad.exe",
+            "readme.txt",
+            "wordpad.exe",
+            "wmic.exe",
+        ] {
             fs::write(rt.join("lib/wine/x86_64-windows").join(f), "").unwrap();
         }
         fs::write(rt.join("lib/wine/i386-windows/kernel32.dll"), "").unwrap();
+        // Setup never creates these: ngen.exe anywhere, services.exe in
+        // syswow64 only (so the 64-bit one still counts).
+        for f in [
+            "x86_64-windows/ngen.exe",
+            "x86_64-windows/services.exe",
+            "i386-windows/services.exe",
+        ] {
+            fs::write(rt.join("lib/wine").join(f), "").unwrap();
+        }
+        fs::create_dir_all(rt.join("share/wine")).unwrap();
+        fs::write(
+            rt.join("share/wine/wine.inf"),
+            "[FakeDlls]\r\n11,,ngen.exe,-\r\n[FakeDllsWow64]\r\n11,,services.exe,-\r\n",
+        )
+        .unwrap();
         let bp = t.path().join("b");
         fs::create_dir_all(bp.join("drive_c/windows/system32")).unwrap();
         fs::create_dir_all(bp.join("drive_c/windows/syswow64")).unwrap();
         fs::write(bp.join("drive_c/windows/system32/KERNEL32.DLL"), "").unwrap();
         fs::write(bp.join(BOTTLE_MARKER), "").unwrap();
+        // Installed outside system32 by Windows setup: not missing.
+        let accessories = bp.join("drive_c/Program Files/Windows NT/Accessories");
+        fs::create_dir_all(&accessories).unwrap();
+        fs::write(accessories.join("wordpad.exe"), "").unwrap();
+        fs::create_dir_all(bp.join("drive_c/windows/system32/wbem")).unwrap();
+        fs::write(bp.join("drive_c/windows/system32/wbem/wmic.exe"), "").unwrap();
         let b = Bottle::open("b", &bp).unwrap();
         assert_eq!(
             missing_placeholders(&rt, &b),
             [
                 "system32/notepad.exe",
                 "system32/ntdll.dll",
+                "system32/services.exe",
                 "syswow64/kernel32.dll"
             ]
         );
