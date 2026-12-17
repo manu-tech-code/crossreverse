@@ -391,12 +391,27 @@ enum BottleCmd {
         /// bottles come with Visual C++ 2015-2022. Remembered.
         #[arg(long)]
         accept_microsoft_terms: bool,
+        /// Packages to put in the bottle, comma-separated: vc2015, vc2010,
+        /// vc2008, dotnet40, dotnet48, directx9, xna40, openal; or
+        /// "recommended", "all" or "none". Remembered for next time. See
+        /// `bottle options`.
+        #[arg(long, value_name = "LIST", conflicts_with_all = ["bare", "dll"])]
+        with: Option<String>,
         /// Also install .NET Framework 4.8 (slow; turns off Wine Mono).
         #[arg(long, conflicts_with_all = ["bare", "dll"])]
         dotnet48: bool,
-        /// Do not add Microsoft's packages to this bottle.
+        /// Do not add any extra packages to this bottle.
         #[arg(long)]
         bare: bool,
+    },
+    /// List the packages a new bottle can come with, and what each costs.
+    Options {
+        /// Show the work for this template (default: the default template).
+        #[arg(long)]
+        template: Option<String>,
+        /// Show the work for this runtime (default: the default runtime).
+        #[arg(long)]
+        runtime: Option<String>,
     },
     /// Show bottle details.
     Info { name: Option<String> },
@@ -789,6 +804,21 @@ enum ModeKind {
     Other,
 }
 
+fn readiness_text(r: base::Readiness) -> String {
+    match r {
+        base::Readiness::Plain => "No extra packages: Wine sets up a plain bottle.".into(),
+        base::Readiness::Ready => {
+            "These packages are already saved, so the bottle is a copy (about a second).".into()
+        }
+        base::Readiness::Extend { add } => format!(
+            "Building on a saved base: {add} more package(s) are fetched and installed."
+        ),
+        base::Readiness::Build { count } => format!(
+            "First time for this combination: {count} package(s) are fetched and installed (several minutes); later bottles are copies."
+        ),
+    }
+}
+
 fn launch(ctx: &Ctx, l: &LaunchArgs, mode: RunMode) -> Result<ExitCode> {
     launch_code(ctx, l, mode).map(ExitCode::from)
 }
@@ -1156,6 +1186,7 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
             default,
             dll,
             accept_microsoft_terms,
+            with,
             dotnet48,
             bare,
         } => {
@@ -1163,10 +1194,52 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                 base::accept_terms(&ctx.settings)?;
             }
             let accepted = accept_microsoft_terms || base::terms_accepted(&ctx.settings);
-            if dotnet48 && !accepted {
-                bail!(
-                    ".NET Framework 4.8 needs Microsoft's license terms ({}); add --accept-microsoft-terms",
-                    base::DOTNET_TERMS_URL
+            // What was asked for: --with, else what was chosen last time,
+            // else Visual C++ for someone who accepted Microsoft's terms.
+            let asked = with.is_some() || dotnet48;
+            let mut options = match &with {
+                Some(list) => base::parse_options(list)?,
+                None => base::saved_selection(&ctx.settings).unwrap_or_else(|| {
+                    if accepted {
+                        base::Dependencies::visual_cpp().options
+                    } else {
+                        Vec::new()
+                    }
+                }),
+            };
+            if dotnet48 {
+                options.push("dotnet48".into());
+            }
+            let mut deps = base::Dependencies::from_ids(&options);
+            if bare || dll.is_some() {
+                deps = base::Dependencies::none();
+            }
+            if deps.needs_terms() && !accepted {
+                let (mine, ours): (Vec<_>, Vec<_>) = deps
+                    .options
+                    .iter()
+                    .filter_map(|o| base::option(o))
+                    .partition(|o| o.microsoft);
+                if asked {
+                    bail!(
+                        "{} need Microsoft's license terms ({}); add --accept-microsoft-terms",
+                        mine.iter().map(|o| o.label).collect::<Vec<_>>().join(", "),
+                        mine[0].terms_url
+                    );
+                }
+                // Remembered from an earlier bottle but never accepted here.
+                eprintln!(
+                    "Leaving out {}: accept Microsoft's license terms ({}) with --accept-microsoft-terms to include them.",
+                    mine.iter().map(|o| o.label).collect::<Vec<_>>().join(", "),
+                    mine[0].terms_url
+                );
+                deps = base::Dependencies::from_ids(
+                    &ours.iter().map(|o| o.id.to_string()).collect::<Vec<_>>(),
+                );
+            } else if deps.is_empty() && !bare && dll.is_none() && !accepted {
+                eprintln!(
+                    "Visual C++ is not included. To add it to new bottles, accept Microsoft's license terms\n({}) with --accept-microsoft-terms.",
+                    base::VC_TERMS_URL
                 );
             }
             let tpl = template::find(tpl.as_deref().unwrap_or(ctx.settings.default_template()))?;
@@ -1183,30 +1256,81 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
                     dll.as_deref(),
                 )?
             } else {
-                if !accepted {
-                    eprintln!(
-                        "Visual C++ is not included. To add it to new bottles, accept Microsoft's license terms\n({}) with --accept-microsoft-terms.",
-                        base::VC_TERMS_URL
-                    );
-                }
                 let new = base::NewBottle {
                     name: &name,
                     template: tpl,
                     runtime: runtime.as_deref(),
                     description: description.as_deref(),
                 };
-                let deps = base::Dependencies {
-                    visual_cpp: accepted,
-                    dotnet48,
-                };
                 let catalog = Catalog::load(&ctx.settings.user_dir);
-                base::create_bottle(&ctx.launcher(), &catalog, &new, deps, &mut cli_progress)?
-                    .bottle
+                if let Ok(r) = base::readiness(
+                    &ctx.launcher(),
+                    &catalog,
+                    tpl,
+                    runtime.as_deref(),
+                    &deps.options,
+                ) {
+                    eprintln!("{}", readiness_text(r));
+                }
+                let made = base::create_bottle(
+                    &ctx.launcher(),
+                    &catalog,
+                    &new,
+                    deps.clone(),
+                    &mut cli_progress,
+                )?;
+                if asked {
+                    base::save_selection(&ctx.settings, &deps.options)?;
+                }
+                made.bottle
             };
             if default || ctx.store.default_name()?.is_none() {
                 ctx.store.set_default(&b.name)?;
             }
             println!("Created bottle '{}' at {}", b.name, b.path.display());
+        }
+        BottleCmd::Options {
+            template: tpl,
+            runtime,
+        } => {
+            let tpl = template::find(tpl.as_deref().unwrap_or(ctx.settings.default_template()))?;
+            let catalog = Catalog::load(&ctx.settings.user_dir);
+            let accepted = base::terms_accepted(&ctx.settings);
+            let chosen = base::saved_selection(&ctx.settings).unwrap_or_else(|| {
+                if accepted {
+                    base::Dependencies::visual_cpp().options
+                } else {
+                    Vec::new()
+                }
+            });
+            println!(
+                "Packages a new bottle can come with (`bottle create --with LIST`); * = chosen by default.\nMicrosoft's license terms are {}.\n",
+                if accepted { "accepted" } else { "not accepted yet (--accept-microsoft-terms)" }
+            );
+            for o in base::OPTIONS {
+                let have = base::option_downloaded(&ctx.settings, &catalog, tpl.arch, o.id);
+                println!(
+                    "{} {:<9} {:<24} {}{}",
+                    if chosen.iter().any(|c| c == o.id) {
+                        "*"
+                    } else {
+                        " "
+                    },
+                    o.id,
+                    o.label,
+                    o.hint,
+                    if have { "  [downloaded]" } else { "" }
+                );
+            }
+            println!(
+                "\nSets: recommended = {}; all = every package above.",
+                base::recommended().join(", ")
+            );
+            if let Ok(r) =
+                base::readiness(&ctx.launcher(), &catalog, tpl, runtime.as_deref(), &chosen)
+            {
+                println!("With the default choice: {}", readiness_text(r));
+            }
         }
         BottleCmd::Info { name } => {
             let b = ctx.store.open(name.as_deref())?;

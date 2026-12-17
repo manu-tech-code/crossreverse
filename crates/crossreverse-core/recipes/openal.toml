@@ -1,0 +1,25 @@
+id = "openal"
+name = "OpenAL"
+category = "Runtimes"
+component = true
+description = "The OpenAL audio library (OpenAL32.dll), used by many games for 3D sound."
+homepage = "https://www.openal.org/downloads/"
+notes = "Downloaded from openal.org. It is a zip holding Creative Labs' oalinst.exe, which is run silently."
+
+[installer]
+url = "https://www.openal.org/downloads/oalinst.zip"
+sha256 = "d165bcb7628fd950d14847585468cc11943b2a1da92a59a839d397c68f9d4b06"
+file_name = "oalinst.zip"
+kind = "zip"
+extract_to = 'C:\windows\temp\openal'
+
+[[run]]
+program = 'C:\windows\temp\openal\oalinst.exe'
+args = ["/silent"]
+ok_exit_codes = [0]
+
+[verify]
+native_dlls = [
+  'C:\windows\system32\OpenAL32.dll',
+  'C:\windows\syswow64\OpenAL32.dll',
+]

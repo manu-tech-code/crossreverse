@@ -1,0 +1,14 @@
+id = "vcrun2008-x64"
+name = "Microsoft Visual C++ 2008 SP1 Redistributable (x64)"
+category = "Runtimes"
+component = true
+description = "64-bit C/C++ runtime (msvcr90/msvcp90) for programs built with Visual Studio 2008."
+homepage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
+download_globs = ["vcredist_x64.exe"]
+
+[installer]
+url = "https://download.microsoft.com/download/5/D/8/5D8C65CB-C849-4025-8E95-C3966CAFD8AE/vcredist_x64.exe"
+sha256 = "c5e273a4a16ab4d5471e91c7477719a2f45ddadb76c7f98a38fa5074a6838654"
+file_name = "vcredist_2008_x64.exe"
+args = ["/q"]
+ok_exit_codes = [0, 3010, 1638]
