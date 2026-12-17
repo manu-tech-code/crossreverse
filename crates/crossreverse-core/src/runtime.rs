@@ -141,12 +141,27 @@ pub struct WineRuntime {
     pub has_d3dmetal: bool,
     /// Wine's own wined3d-backed d3d11 is the builtin.
     pub has_wined3d: bool,
-    /// `winevulkan` unix side is present (needed by DXVK via MoltenVK).
+    /// Wine can use Vulkan (needed by DXVK via MoltenVK).
     pub has_vulkan: bool,
     /// DXMT's `winemetal` unix side is installed into this runtime.
     pub has_winemetal: bool,
     /// Discovered automatically rather than registered by the user.
     pub discovered: bool,
+}
+
+/// `winevulkan.so` ships even in a Wine configured without Vulkan (Apple's
+/// Game Porting Toolkit is one). Such a build carries the error it prints
+/// when a program asks for Vulkan, in its Mac driver or `win32u`.
+fn built_without_vulkan(unix_dirs: &[&Path]) -> bool {
+    const MESSAGE: &[u8] = b"Wine was built without Vulkan support";
+    unix_dirs.iter().any(|dir| {
+        ["winemac.drv.so", "winemac.so", "win32u.so"]
+            .iter()
+            .any(|f| {
+                std::fs::read(dir.join(f))
+                    .is_ok_and(|data| data.windows(MESSAGE.len()).any(|w| w == MESSAGE))
+            })
+    })
 }
 
 impl WineRuntime {
@@ -205,7 +220,7 @@ impl WineRuntime {
             host_arch,
             has_d3dmetal,
             has_wined3d,
-            has_vulkan: unix_has("winevulkan.so"),
+            has_vulkan: unix_has("winevulkan.so") && !built_without_vulkan(&[&unix, &unix_arm]),
             has_winemetal: unix_has("winemetal.so"),
             discovered: false,
             root,
@@ -802,6 +817,13 @@ mod tests {
         assert!(rt.has_vulkan && !rt.has_d3dmetal && !rt.has_winemetal);
         assert!(rt.supports_win32_prefix());
         assert!(rt.wine.ends_with("bin/wine"));
+
+        std::fs::write(
+            t.path().join("lib/wine/x86_64-unix/win32u.so"),
+            b"\0Wine was built without Vulkan support.\0",
+        )
+        .unwrap();
+        assert!(!WineRuntime::detect("w", t.path()).unwrap().has_vulkan);
     }
 
     #[test]

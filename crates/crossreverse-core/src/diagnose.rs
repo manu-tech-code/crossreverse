@@ -242,15 +242,8 @@ fn classify_line(line: &str, lower: &str) -> Option<(String, Finding)> {
         let dll = between(line, "Library ", " ")
             .or_else(|| between(line, "library ", " "))
             .unwrap_or("a required DLL");
-        let (name, recipe) = (dll.to_string(), recipe_for_dll(dll));
-        let steam_dll = name.to_ascii_lowercase().starts_with("steam_api");
-        let hint = match recipe {
-            _ if steam_dll => "The game's Steam library is missing. Extract the game again, or install Steam in this bottle.".into(),
-            Some(r) => format!(
-                "Install the '{r}' recipe into this bottle (Install tab, or `crossreverse install {r} --bottle NAME`), then run the program again."
-            ),
-            None => "The program needs a Windows component this bottle does not have. Install the program's own prerequisites into this bottle, or copy the DLL next to the program.".into(),
-        };
+        let name = dll.to_string();
+        let hint = dll_advice(&name);
         return Some((
             format!("dll:{}", name.to_ascii_lowercase()),
             finding(format!("Missing Windows library: {name}"), hint, line, true),
@@ -320,6 +313,24 @@ fn classify_line(line: &str, lower: &str) -> Option<(String, Finding)> {
                 true,
             ),
         ));
+    }
+    // "wine: Call from … to unimplemented function x.dll.Name, aborting"
+    if lower.starts_with("wine:") || lower.contains(" wine:") {
+        if let Some(i) = lower.find("unimplemented function ") {
+            let function: String = line[i + "unimplemented function ".len()..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ',')
+                .collect();
+            return Some((
+                format!("unimplemented:{}", function.to_ascii_lowercase()),
+                finding(
+                    format!("This Wine runtime lacks a function the program needs ({function})"),
+                    "Run it with a newer Wine: pick one such as devel in the bottle's Settings, or use `crossreverse run -b <bottle> --runtime devel <program>`. A game that needs D3DMetal may need a newer Game Porting Toolkit instead.",
+                    line,
+                    true,
+                ),
+            ));
+        }
     }
     if lower.contains("unhandled exception")
         || lower.contains("unhandled page fault")
@@ -474,12 +485,26 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The built-in recipe that normally supplies a DLL, matched by family.
-fn recipe_for_dll(dll: &str) -> Option<&'static str> {
+/// What to do about a missing DLL, matched by family. Names a recipe only
+/// when that recipe really contains the DLL.
+fn dll_advice(dll: &str) -> String {
     let d = dll.to_ascii_lowercase();
     let d = d.trim_end_matches(".dll");
     let has = |p: &[&str]| p.iter().any(|x| d.starts_with(x));
-    if has(&[
+    let install = |r: &str| {
+        format!(
+            "Install the '{r}' recipe into this bottle (Install tab, or `crossreverse install {r} --bottle NAME`), then run the program again."
+        )
+    };
+    // Components CrossReverse has no recipe for.
+    let by_hand = |what: &str| {
+        format!(
+            "This is part of {what}, which CrossReverse cannot install yet. Run that installer in this bottle: games often ship it in a _CommonRedist or redist folder."
+        )
+    };
+    if has(&["steam_api"]) {
+        "The game's Steam library is missing. Extract the game again, or install Steam in this bottle.".into()
+    } else if has(&[
         "msvcp140",
         "vcruntime140",
         "concrt140",
@@ -488,31 +513,42 @@ fn recipe_for_dll(dll: &str) -> Option<&'static str> {
         "ucrtbase",
         "api-ms-win-crt",
     ]) {
-        Some("vcrun2022")
+        "Install Visual C++ 2015-2022 into this bottle: the 'vcrun2022' recipe for a 64-bit program, 'vcrun2022-x86' for a 32-bit one.".into()
     } else if has(&["msvcr120", "msvcp120", "mfc120", "vcomp120"]) {
-        Some("vcrun2019")
+        by_hand("Visual C++ 2013")
+    } else if has(&["msvcr110", "msvcp110", "mfc110", "vcomp110"]) {
+        by_hand("Visual C++ 2012")
     } else if has(&["msvcr100", "msvcp100", "mfc100"]) {
-        Some("vcrun2010")
+        format!(
+            "{} It covers 32-bit programs only; for a 64-bit one, run the game's own Visual C++ 2010 installer.",
+            install("vcrun2010")
+        )
     } else if has(&["msvcr90", "msvcp90", "mfc90"]) {
-        Some("vcrun2008")
+        format!(
+            "{} It covers 32-bit programs only; for a 64-bit one, run the game's own Visual C++ 2008 installer.",
+            install("vcrun2008")
+        )
+    } else if has(&["msvcr80", "msvcp80", "mfc80"]) {
+        by_hand("Visual C++ 2005")
+    } else if has(&["openal32"]) {
+        by_hand("OpenAL")
+    } else if has(&["physx"]) {
+        by_hand("NVIDIA PhysX")
     } else if has(&[
-        "d3dx9",
-        "d3dx10",
-        "d3dx11",
+        "d3dx",
         "d3dcompiler",
         "xinput",
         "xaudio",
         "x3daudio",
         "xapofx",
-        "d3dx",
     ]) {
-        Some("directx9")
+        install("directx9")
     } else if has(&["mscoree", "mscorlib", "clr", "system."]) {
-        Some("dotnet48")
+        install("dotnet48")
     } else if has(&["xnagameplatform", "microsoft.xna"]) {
-        Some("xna40")
+        install("xna40")
     } else {
-        None
+        "The program needs a Windows component this bottle does not have. Install the program's own prerequisites into this bottle, or copy the DLL next to the program.".into()
     }
 }
 
@@ -555,6 +591,27 @@ mod tests {
         let d = analyze(log, Ended::Code(1));
         assert!(d.findings[0].title.starts_with("A 32-bit program"), "{d:?}");
         assert!(d.findings[0].hint.contains("devel"));
+    }
+
+    #[test]
+    fn unimplemented_function_points_at_the_runtime() {
+        let out = "wine: Call from 000000007B01547E to unimplemented function mfplat.dll.MFInitAMMediaTypeFromMFMediaType, aborting\n\
+                   wine: Unimplemented function mfplat.dll.MFInitAMMediaTypeFromMFMediaType called at address 000000007B01547E (thread 01e8), starting debugger...\n";
+        let d = analyze(out, Ended::Code(1));
+        assert_eq!(d.findings.len(), 1, "{d:?}");
+        assert!(d.findings[0]
+            .title
+            .contains("mfplat.dll.MFInitAMMediaTypeFromMFMediaType"));
+        assert!(d.findings[0].hint.contains("newer Wine"));
+    }
+
+    #[test]
+    fn dll_advice_only_names_recipes_that_have_the_dll() {
+        assert!(!dll_advice("MSVCR120.dll").contains("vcrun"));
+        assert!(dll_advice("MSVCR120.dll").contains("Visual C++ 2013"));
+        assert!(dll_advice("vcruntime140.dll").contains("vcrun2022-x86"));
+        assert!(dll_advice("OpenAL32.dll").contains("OpenAL"));
+        assert!(dll_advice("d3dx9_43.dll").contains("directx9"));
     }
 
     #[test]
