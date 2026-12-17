@@ -7,5 +7,6 @@ template = "win10_64"
 
 [installer]
 url = "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.4/npp.8.7.4.Installer.x64.exe"
+sha256 = "4c895dd29a0bc5e30506cb67ab7199150de73fc41a4221974f3e4bb576474600"
 file_name = "npp.8.7.4.Installer.x64.exe"
 args = ["/S"]

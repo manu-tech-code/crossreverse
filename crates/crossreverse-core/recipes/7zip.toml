@@ -7,6 +7,7 @@ template = "win10_64"
 
 [installer]
 url = "https://www.7-zip.org/a/7z2409-x64.exe"
+sha256 = "bdd1a33de78618d16ee4ce148b849932c05d0015491c34887846d431d29f308e"
 file_name = "7z2409-x64.exe"
 args = ["/S"]
 

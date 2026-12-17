@@ -89,7 +89,17 @@ impl BottleStore {
         Ok(out)
     }
 
+    /// A name that is one plain path component. Lookups (unlike creation)
+    /// accept leading dots, which old bottles may have, but never a name
+    /// that could step outside the bottle root.
+    fn is_plain_component(name: &str) -> bool {
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+    }
+
     fn locate(&self, name: &str) -> Option<PathBuf> {
+        if !Self::is_plain_component(name) {
+            return None;
+        }
         self.roots
             .iter()
             .map(|r| r.join(name))
@@ -110,6 +120,9 @@ impl BottleStore {
     }
 
     pub fn exists(&self, name: &str) -> bool {
+        if !Self::is_plain_component(name) {
+            return false;
+        }
         self.roots
             .iter()
             .any(|r| fs::symlink_metadata(r.join(name)).is_ok())
@@ -367,6 +380,26 @@ mod tests {
             assert!(BottleStore::validate_name(n).is_err(), "{n:?}");
         }
         assert!(BottleStore::validate_name("My Games 2").is_ok());
+    }
+
+    #[test]
+    fn lookups_cannot_leave_the_bottle_root() {
+        let t = tempfile::tempdir().unwrap();
+        let store = BottleStore::new(vec![t.path().join("Bottles")]);
+        make(&store, "ok");
+        // A bottle-shaped folder beside the root, reachable only through `..`.
+        fs::create_dir_all(t.path().join("outside")).unwrap();
+        fs::write(t.path().join("outside").join(BOTTLE_MARKER), "").unwrap();
+        for n in ["../outside", "..", ".", "a/../../outside", ""] {
+            assert!(store.open(Some(n)).is_err(), "{n:?}");
+            assert!(store.trash(n, &t.path().join("Trash")).is_err(), "{n:?}");
+            assert!(
+                store.archive(n, &t.path().join("x.crbottle")).is_err(),
+                "{n:?}"
+            );
+        }
+        assert!(t.path().join("outside").exists());
+        assert!(store.open(Some("ok")).is_ok());
     }
 
     #[test]

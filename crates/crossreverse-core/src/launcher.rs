@@ -70,6 +70,10 @@ pub struct LaunchOptions {
     /// (unless `log_file` names one) so a failure can be explained. For
     /// callers with no terminal to show output on; implied by `detach`.
     pub capture: bool,
+    /// For `RunMode::Start`: have `start` wait for the program, so the
+    /// process we watch lasts as long as the program does instead of
+    /// handing off and exiting at once.
+    pub wait: bool,
 }
 
 /// How long a detached launch is watched before it is reported as running.
@@ -77,9 +81,17 @@ pub struct LaunchOptions {
 /// within this.
 pub const DETACH_WATCH: Duration = Duration::from_secs(6);
 
-/// `WINEDEBUG` used when output is captured for diagnosis: errors only, so
-/// logs stay small and the launch stays fast.
-pub const CAPTURE_DEBUG_CHANNELS: &str = "-all,err+all";
+/// The longer watch the app uses: it stays open anyway, and some programs
+/// take a while to give up.
+pub const APP_WATCH: Duration = Duration::from_secs(15);
+
+/// How much of a captured log is read to explain a failure. Generous, so
+/// that early lines are not lost behind a chatty program.
+const LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `WINEDEBUG` used when output is captured for diagnosis: errors and process
+/// starts only, so logs stay small and the launch stays fast.
+pub const CAPTURE_DEBUG_CHANNELS: &str = "-all,err+all,+pid,+process";
 
 /// Default `WINEDEBUG` when a log file is requested; matches the channels
 /// CrossOver enables for its "debug log" option.
@@ -103,6 +115,8 @@ pub struct PreparedLaunch {
     pub detach: bool,
     /// Capture output to an automatic log (see [`LaunchOptions::capture`]).
     pub capture: bool,
+    /// How long a detached launch is watched for an early exit.
+    pub watch: Duration,
     pub needs_upgrade: bool,
     /// Id of the compatibility rule applied, if any.
     pub compat_rule: Option<String>,
@@ -432,7 +446,7 @@ impl<'a> Launcher<'a> {
         }
         env_remove.retain(|k| !env.contains_key(k));
 
-        let argv = build_argv(&runtime, &mode);
+        let argv = build_argv(&runtime, &mode, opts.wait);
         let needs_upgrade =
             !opts.no_upgrade && bottle.runtime_stamp() != Some(runtime.stamp().as_str());
         let template_steps = if opts.no_upgrade || !mode.runs_wine() || bottle.is_managed() {
@@ -460,6 +474,7 @@ impl<'a> Launcher<'a> {
             log_file: opts.log_file.clone(),
             detach: opts.detach,
             capture: opts.capture || opts.detach,
+            watch: DETACH_WATCH,
             needs_upgrade,
             compat_rule: rule.map(|r| r.id),
             mode_emulation,
@@ -599,12 +614,12 @@ impl<'a> Launcher<'a> {
 
     /// Runs a prepared launch and reports how it went: its exit, the log it
     /// left (when output was captured) and, if it failed, why. A detached
-    /// launch is watched for [`DETACH_WATCH`] so a program that dies at
+    /// launch is watched for [`PreparedLaunch::watch`] so a program that dies at
     /// startup is reported instead of "started".
     pub fn execute_reported(&self, mut p: PreparedLaunch) -> Result<LaunchReport> {
         let mut resync = false;
         {
-            let _lock = BottleLock::acquire(&p.bottle.path)?;
+            let _lock = BottleLock::acquire_within(&p.bottle.path, LOCK_WAIT)?;
             p.bottle.reload()?;
             let mut dirty = false;
             if p.needs_upgrade {
@@ -714,14 +729,31 @@ impl<'a> Launcher<'a> {
         let started = Instant::now();
         let mut child = spawn(&p)?;
         let status = if p.detach {
-            wait_up_to(&mut child, DETACH_WATCH).at(&p.argv[0])?
+            let status = wait_up_to(&mut child, p.watch).at(&p.argv[0])?;
+            if status.is_none() {
+                // Reap it when it ends, so it doesn't linger as a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            status
         } else {
             Some(child.wait().at(&p.argv[0])?)
+        };
+        let output = match p.log_file.as_deref() {
+            // It quit while being watched: let the last lines arrive.
+            Some(l) if p.detach && status.is_some() => {
+                crate::diagnose::read_settled(l, LOG_READ_BYTES)
+            }
+            Some(l) => crate::diagnose::read_output(l, LOG_READ_BYTES),
+            None => String::new(),
         };
         Ok(LaunchReport::new(
             status,
             p.log_file.clone(),
+            &output,
             started.elapsed(),
+            p.watch,
         ))
     }
 
@@ -844,6 +876,7 @@ impl<'a> Launcher<'a> {
                 program: "winecfg".into(),
                 args: vec!["-v".into(), template.windows_version.into()],
             },
+            false,
         );
         run_checked(&p, "winecfg -v")?;
         wait_wineserver(&p)?;
@@ -873,7 +906,7 @@ fn log_hook_problems(bottle: &Bottle, problems: Vec<String>) {
     }
 }
 
-fn build_argv(rt: &WineRuntime, mode: &RunMode) -> Vec<OsString> {
+fn build_argv(rt: &WineRuntime, mode: &RunMode, wait: bool) -> Vec<OsString> {
     let mut v: Vec<OsString> = Vec::new();
     match mode {
         RunMode::Exe { program, args } => {
@@ -884,6 +917,9 @@ fn build_argv(rt: &WineRuntime, mode: &RunMode) -> Vec<OsString> {
         RunMode::Start { document } => {
             v.push(rt.wine.clone().into());
             v.push("start".into());
+            if wait {
+                v.push("/wait".into());
+            }
             if Path::new(document).exists() {
                 v.push("/unix".into());
             }
@@ -1010,8 +1046,50 @@ fn spawn(p: &PreparedLaunch) -> Result<std::process::Child> {
     c.spawn().at(&p.argv[0])
 }
 
+/// Longest a setup step (`wineboot`, `reg add`, `winecfg`) may take while the
+/// bottle lock is held. Past this the step is killed, so one stuck Wine
+/// process cannot freeze every later launch of the bottle.
+const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait for the wineserver to exit and flush the registry.
+const WINESERVER_FLUSH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// How long a launch waits for another process to finish setting the bottle
+/// up before it reports the bottle as busy.
+const LOCK_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Waits for `child` for at most `limit`; kills it and returns `None` when
+/// it runs longer.
+fn wait_limited(
+    child: &mut std::process::Child,
+    limit: Duration,
+    program: &OsString,
+) -> Result<Option<ExitStatus>> {
+    let began = Instant::now();
+    loop {
+        if let Some(s) = child.try_wait().at(program)? {
+            return Ok(Some(s));
+        }
+        if began.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
-    let status = spawn(p)?.wait().at(&p.argv[0])?;
+    let mut child = spawn(p)?;
+    let Some(status) = wait_limited(&mut child, SETUP_STEP_TIMEOUT, &p.argv[0])? else {
+        return Err(Error::CommandFailed {
+            command: what.to_string(),
+            status: format!(
+                "timed out after {} minutes and was stopped",
+                SETUP_STEP_TIMEOUT.as_secs() / 60
+            ),
+        });
+    };
     if status.success() {
         Ok(())
     } else {
@@ -1031,17 +1109,21 @@ pub struct LaunchReport {
     /// Where its output was captured.
     pub log_file: Option<PathBuf>,
     pub elapsed: Duration,
+    /// An exit sooner than this counts as dying at startup.
+    pub watch: Duration,
     pub diagnosis: Diagnosis,
 }
 
 impl LaunchReport {
-    fn new(status: Option<ExitStatus>, log_file: Option<PathBuf>, elapsed: Duration) -> Self {
+    fn new(
+        status: Option<ExitStatus>,
+        log_file: Option<PathBuf>,
+        output: &str,
+        elapsed: Duration,
+        watch: Duration,
+    ) -> Self {
         let ended = status.map_or(Ended::Running, Ended::from_status);
-        let output = log_file
-            .as_deref()
-            .map(|l| crate::diagnose::read_output(l, 256 * 1024))
-            .unwrap_or_default();
-        let mut diagnosis = crate::diagnose::analyze(&output, ended);
+        let mut diagnosis = crate::diagnose::analyze(output, ended);
         // A program that is still running has not failed, whatever noise it
         // logged so far.
         if ended == Ended::Running {
@@ -1051,6 +1133,7 @@ impl LaunchReport {
             status,
             log_file,
             elapsed,
+            watch,
             diagnosis,
         }
     }
@@ -1067,7 +1150,7 @@ impl LaunchReport {
             None => false,
             Some(s) => {
                 Ended::from_status(s).is_failure()
-                    || (self.elapsed < DETACH_WATCH && self.diagnosis.has_fatal())
+                    || (self.elapsed < self.watch && self.diagnosis.has_fatal())
             }
         }
     }
@@ -1096,6 +1179,7 @@ fn launch_label(argv: &[OsString]) -> String {
     argv.iter()
         .skip(1)
         .map(|a| a.to_string_lossy())
+        .filter(|a| a != "start")
         .find(|a| !a.starts_with('-') && !a.starts_with('/') || a.contains('.'))
         .map(|a| a.into_owned())
         .unwrap_or_else(|| "run".into())
@@ -1116,6 +1200,9 @@ fn wait_up_to(child: &mut std::process::Child, limit: Duration) -> io::Result<Op
 }
 
 /// Waits for the bottle's wineserver to exit so the registry is flushed.
+/// Gives up quietly after [`WINESERVER_FLUSH_TIMEOUT`]: the wait only makes
+/// sure files are written, and a program still running in the bottle keeps
+/// the wineserver alive on purpose.
 fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
     let mut w = p.clone();
     w.argv = build_argv(
@@ -1123,8 +1210,16 @@ fn wait_wineserver(p: &PreparedLaunch) -> Result<()> {
         &RunMode::Wineserver {
             args: vec!["-w".into()],
         },
+        false,
     );
-    run_checked(&w, "wineserver -w")
+    let mut child = spawn(&w)?;
+    match wait_limited(&mut child, WINESERVER_FLUSH_TIMEOUT, &w.argv[0])? {
+        Some(s) if !s.success() => Err(Error::CommandFailed {
+            command: "wineserver -w".into(),
+            status: s.to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Parses `a,b=n,b;c=d` style `WINEDLLOVERRIDES` into `(dll, mode)` pairs.

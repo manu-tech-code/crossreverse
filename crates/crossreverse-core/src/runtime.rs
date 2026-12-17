@@ -863,7 +863,11 @@ mod tests {
         assert_eq!(rt.x86_emulator(), None);
         assert_eq!(rt.unix_dir_name(), "x86_64-unix");
         testutil::write_macho(&t.path().join("bin/wineserver"), "arm64");
-        fs::write(t.path().join("lib/wine/aarch64-windows/libarm64ecfex.dll"), b"").unwrap();
+        fs::write(
+            t.path().join("lib/wine/aarch64-windows/libarm64ecfex.dll"),
+            b"",
+        )
+        .unwrap();
         let rt = WineRuntime::detect("a", t.path()).unwrap();
         assert_eq!(rt.host_arch, HostArch::Arm64);
         assert_eq!(rt.x86_emulator().as_deref(), Some("libarm64ecfex.dll"));

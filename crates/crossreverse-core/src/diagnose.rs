@@ -116,6 +116,29 @@ pub fn read_output(log: &Path, max: u64) -> String {
     crate::logs::tail(log, max).unwrap_or_default()
 }
 
+/// The log of a launch that has just ended, once it has stopped growing:
+/// the launcher process can exit a moment before the program writes its
+/// last lines. Waits at most a few seconds.
+pub fn read_settled(log: &Path, max: u64) -> String {
+    let began = std::time::Instant::now();
+    let (mut last, mut stable) = (None, 0);
+    loop {
+        let len = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        if last == Some(len) {
+            stable += 1;
+        } else {
+            last = Some(len);
+            stable = 0;
+        }
+        // About a second without a new line, or give up after eight.
+        if stable >= 4 || began.elapsed() > std::time::Duration::from_secs(8) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    read_output(log, max)
+}
+
 const MAX_FINDINGS: usize = 4;
 const MAX_EXCERPT: usize = 8;
 
@@ -131,13 +154,24 @@ pub fn analyze(output: &str, ended: Ended) -> Diagnosis {
         }
     };
 
+    if let Some(f) = steam(output) {
+        push(&mut d, "steam".into(), f);
+    }
+    // The crash handler of a 32-bit process is the one under syswow64.
+    let all = output.to_ascii_lowercase();
+    let crash_is_32_bit = all.contains("syswow64") && all.contains("winedbg");
+
     for line in output.lines() {
         let l = line.trim();
         if l.is_empty() {
             continue;
         }
         let lower = l.to_ascii_lowercase();
-        if let Some((key, f)) = classify_line(l, &lower) {
+        if let Some((key, mut f)) = classify_line(l, &lower) {
+            if key == "crash" && crash_is_32_bit {
+                f.title = f.title.replacen("The program", "A 32-bit program", 1);
+                f.hint = "Some Wine builds, Game Porting Toolkit's in particular, handle 32-bit programs poorly. Pick a newer runtime such as devel in the bottle's Settings, or run just this program with `crossreverse run -b <bottle> --runtime devel <program>`. Games that need D3DMetal should keep the Game Porting Toolkit runtime.".into();
+            }
             push(&mut d, key, f);
         }
         if is_error_line(&lower) {
@@ -157,6 +191,30 @@ pub fn analyze(output: &str, ended: Ended) -> Diagnosis {
     // specific cause from the log, so list specific causes first.
     d.findings.sort_by_key(|f| !f.fatal);
     d
+}
+
+/// The program tried to hand over to Steam and quit.
+fn steam(output: &str) -> Option<Finding> {
+    let line = output.lines().find(|l| {
+        l.contains("steam://")
+            && (l.contains("CreateProcess") || l.contains("ShellExecute") || l.contains("cmdline"))
+    })?;
+    let id: String = line
+        .split("steam://run/")
+        .nth(1)
+        .map(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect())
+        .unwrap_or_default();
+    let what = if id.is_empty() {
+        "Steam".to_string()
+    } else {
+        format!("Steam (steam://run/{id})")
+    };
+    Some(finding(
+        format!("The game tried to relaunch through {what} and quit"),
+        "A game started outside Steam does this when it finds no Steam. Install Steam in this bottle, sign in with an account that owns the game and start it from there. If this copy is meant to run without Steam, its Steam files may be missing: extract it again, or check where you downloaded it.",
+        line,
+        true,
+    ))
 }
 
 fn is_error_line(lower: &str) -> bool {
@@ -185,7 +243,9 @@ fn classify_line(line: &str, lower: &str) -> Option<(String, Finding)> {
             .or_else(|| between(line, "library ", " "))
             .unwrap_or("a required DLL");
         let (name, recipe) = (dll.to_string(), recipe_for_dll(dll));
+        let steam_dll = name.to_ascii_lowercase().starts_with("steam_api");
         let hint = match recipe {
+            _ if steam_dll => "The game's Steam library is missing. Extract the game again, or install Steam in this bottle.".into(),
             Some(r) => format!(
                 "Install the '{r}' recipe into this bottle (Install tab, or `crossreverse install {r} --bottle NAME`), then run the program again."
             ),
@@ -223,7 +283,10 @@ fn classify_line(line: &str, lower: &str) -> Option<(String, Finding)> {
             ),
         ));
     }
-    if lower.starts_with("wine: cannot find") || lower.contains("wine: failed to open") {
+    if lower.contains("wine: cannot find")
+        || lower.contains("wine: failed to open")
+        || lower.contains("wine: could not load")
+    {
         return Some((
             "notfound".into(),
             finding(
@@ -474,6 +537,24 @@ mod tests {
         assert!(d.findings[0].title.contains("exit code 3"));
         assert!(analyze("", Ended::Code(0)).findings.is_empty());
         assert!(analyze("", Ended::Running).findings.is_empty());
+    }
+
+    #[test]
+    fn steam_handover_is_recognised() {
+        let log = r#"48701.493:0020:0024:trace:process:CreateProcessInternalW app (null) cmdline L"\"steam://run/1597080//\"""#;
+        let d = analyze(log, Ended::Code(0));
+        assert!(d.has_fatal());
+        assert!(d.findings[0].title.contains("steam://run/1597080"), "{d:?}");
+        assert!(d.findings[0].hint.contains("Install Steam"));
+    }
+
+    #[test]
+    fn crash_in_a_32_bit_process_points_at_the_runtime() {
+        let log = "0110:0114:err:seh:x\n\
+                   0110:0114:trace:process:NtCreateUserProcess L\"\\??\\C:\\windows\\syswow64\\winedbg.exe\" image";
+        let d = analyze(log, Ended::Code(1));
+        assert!(d.findings[0].title.starts_with("A 32-bit program"), "{d:?}");
+        assert!(d.findings[0].hint.contains("devel"));
     }
 
     #[test]

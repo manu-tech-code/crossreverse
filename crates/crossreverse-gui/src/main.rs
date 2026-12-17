@@ -20,7 +20,7 @@ use crossreverse_core::desktop::{self, MenuEntry};
 use crossreverse_core::detect::{self, FoundInstaller, InstalledApp};
 use crossreverse_core::doctor::{self, Check, Status};
 use crossreverse_core::install::{InstallRequest, Installer, Progress, Target};
-use crossreverse_core::launcher::cli_executable;
+use crossreverse_core::launcher::{cli_executable, APP_WATCH};
 use crossreverse_core::ratings::{self, RatingsFile};
 use crossreverse_core::recipe::Catalog;
 use crossreverse_core::settings::user_dir;
@@ -762,6 +762,10 @@ impl App {
                 capture: true,
                 ..Default::default()
             };
+            // `start` normally hands the program off and exits at once; waiting
+            // makes the watched process last as long as the program does.
+            let watch = detach && matches!(mode, RunMode::Exe { .. } | RunMode::Start { .. });
+            opts.wait = watch;
             if let Some(ch) = debug_preset.as_deref().and_then(logs::channels) {
                 let b = c.store.open(Some(&bottle)).map_err(|e| e.to_string())?;
                 let label = match &mode {
@@ -774,9 +778,12 @@ impl App {
                 opts.debug = Some(ch);
                 opts.log_file = Some(path);
             }
-            let p = launcher
+            let mut p = launcher
                 .prepare(Some(&bottle), mode, &opts)
                 .map_err(|e| e.to_string())?;
+            if watch {
+                p.watch = APP_WATCH;
+            }
             for w in &p.warnings {
                 log.line(format!("warning: {w}"));
             }

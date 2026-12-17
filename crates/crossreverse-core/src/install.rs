@@ -183,6 +183,12 @@ pub fn fetch(
             "2",
             "--connect-timeout",
             "30",
+            // Give up when the transfer stalls (under 1 KB/s for a minute)
+            // rather than hanging; a slow but moving download is fine.
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
             "--silent",
             "--show-error",
             "-o",
