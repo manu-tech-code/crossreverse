@@ -38,6 +38,7 @@
 <p class="intro">A bottle is a separate Windows environment for one program, so programs never interfere with each other.</p>
 <h2 id="create">Create a bottle</h2>
 <p>Click <b>+</b> next to Bottles in the sidebar and name the bottle. New bottles start as Windows 10, 64-bit, using the runtime set as your default. You can change both later in the bottle's Settings tab.</p>
+<p>A new bottle comes with Wine Mono for .NET programs. In the New Bottle window, <b>Include</b> also lets you add <b>Visual C++ 2015–2022</b> (32-bit and 64-bit) and, optionally, <b>.NET Framework 4.8</b>. Ticking them means you accept Microsoft's license terms, and CrossReverse remembers that. The first bottle for a runtime downloads and installs them into a hidden base bottle, which takes a few minutes. After that, new bottles are copies of it and appear in about a second. If the packages can't be installed, you still get the bottle, with a message saying why. .NET Framework 4.8 is slow to install and turns Wine Mono off in that bottle, so leave it unticked unless a program needs it.</p>
 <p>One bottle per program is a good habit: if a program needs odd settings or a particular Windows version, it won't affect anything else. Installing from the catalog creates a fresh bottle for you.</p>
 <div data-demo="create-bottle"></div>
 <div class="shot"><img src="../img/bs-light.webp" width="2360" height="1520" alt="A bottle named Steam with its tabs and settings" loading="lazy"></div>

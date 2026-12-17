@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use crossreverse_core::base;
 use crossreverse_core::bottle::{
     FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES, FLAG_METAL_HUD, SECTION_DLL, SECTION_ENV,
 };
@@ -207,6 +208,8 @@ struct NewBottleForm {
     template: String,
     runtime: String,
     description: String,
+    visual_cpp: bool,
+    dotnet48: bool,
 }
 
 struct RunForm {
@@ -717,6 +720,7 @@ impl App {
     fn new_bottle_form(&self) -> NewBottleForm {
         NewBottleForm {
             template: self.ctx.settings.default_template().to_string(),
+            visual_cpp: base::terms_accepted(&self.ctx.settings),
             ..Default::default()
         }
     }
@@ -3486,6 +3490,24 @@ impl App {
                 theme::form_row(ui, "Description", Some("Optional"), |ui| {
                     theme::text_field(ui, &mut form.description, "", 260.0);
                 });
+                theme::form_row(ui, "Include", Some("Wine Mono is built in"), |ui| {
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut form.visual_cpp, "Visual C++ 2015–2022");
+                        ui.add_enabled(
+                            form.visual_cpp,
+                            egui::Checkbox::new(&mut form.dotnet48, ".NET Framework 4.8"),
+                        )
+                        .on_hover_text("Slow to install, and turns Wine Mono off");
+                        ui.hyperlink_to(
+                            "Ticking these accepts Microsoft's license terms",
+                            if form.dotnet48 {
+                                base::DOTNET_TERMS_URL
+                            } else {
+                                base::VC_TERMS_URL
+                            },
+                        );
+                    });
+                });
                 dialog_footer(ui, |ui| {
                     let ok = !form.name.trim().is_empty();
                     create |= ui
@@ -3503,25 +3525,38 @@ impl App {
                     form.runtime.clone(),
                     form.description.clone(),
                 );
+                let deps = base::Dependencies {
+                    visual_cpp: form.visual_cpp,
+                    dotnet48: form.visual_cpp && form.dotnet48,
+                };
                 self.selected = Some(name.clone());
                 self.view = View::Bottles;
                 self.spawn(format!("Create bottle {name}"), move |c, log| {
                     let t = template::find(&tpl).map_err(|e| e.to_string())?;
                     log.line(format!("Initialising {} prefix…", t.description));
                     let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
-                    let b = launcher
-                        .create_bottle(
-                            &name,
-                            t,
-                            (!rt.is_empty()).then_some(rt.as_str()),
-                            (!desc.is_empty()).then_some(desc.as_str()),
-                            Some("mscoree,mshtml="),
-                        )
-                        .map_err(|e| e.to_string())?;
+                    if deps.visual_cpp {
+                        base::accept_terms(&c.settings).map_err(|e| e.to_string())?;
+                    }
+                    let new = base::NewBottle {
+                        name: &name,
+                        template: t,
+                        runtime: (!rt.is_empty()).then_some(rt.as_str()),
+                        description: (!desc.is_empty()).then_some(desc.as_str()),
+                    };
+                    let catalog = Catalog::load(&c.settings.user_dir);
+                    let created = base::create_bottle(&launcher, &catalog, &new, deps, &mut |p| {
+                        log.progress(p)
+                    })
+                    .map_err(|e| e.to_string())?;
+                    let b = created.bottle;
                     if c.store.default_name().ok().flatten().is_none() {
                         let _ = c.store.set_default(&b.name);
                     }
-                    Ok(format!("created at {}", b.path.display()))
+                    Ok(match created.warnings.first() {
+                        Some(w) => format!("created, but {w}"),
+                        None => format!("created at {}", b.path.display()),
+                    })
                 });
             } else if !(cancel || m.should_close()) {
                 self.new_bottle = Some(form);

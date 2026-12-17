@@ -212,6 +212,12 @@ pub struct Recipe {
     pub winver: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// DLLs in `system32`/`syswow64` for which Wine's own copy is moved
+    /// aside while the installer runs. Microsoft's installers skip files
+    /// that look newer than theirs, as some of Wine's do. A copy the
+    /// installer does not replace is put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace_builtin: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dll_overrides: BTreeMap<String, String>,
     #[serde(default)]
@@ -621,7 +627,10 @@ mod tests {
         for id in ["dotnet48", "xna40", "directx9"] {
             assert!(c.get(id).unwrap().verify.is_some(), "{id}");
         }
-        let dotnet = c.get("dotnet48").unwrap().installer.as_ref().unwrap();
+        let recipe = c.get("dotnet48").unwrap();
+        // Wine's own mscoree.dll must not count as an installed runtime.
+        assert!(!recipe.verify.as_ref().unwrap().native_dlls.is_empty());
+        let dotnet = recipe.installer.as_ref().unwrap();
         assert_eq!(dotnet.winver.as_deref(), Some("win7"));
         assert_eq!(c.get("directx9").unwrap().run[0].ok_exit_codes, [0, -9]);
     }

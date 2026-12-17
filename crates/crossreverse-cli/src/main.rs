@@ -15,8 +15,8 @@ use crossreverse_core::launcher::{cli_executable, PreparedLaunch};
 use crossreverse_core::recipe::{Catalog, Recipe};
 use crossreverse_core::settings::user_dir;
 use crossreverse_core::{
-    crosstie, detect, doctor, feed, logs, maintenance, panels, provision, ratings, support, update,
-    urlscheme,
+    base, crosstie, detect, doctor, feed, logs, maintenance, panels, provision, ratings, support,
+    update, urlscheme,
 };
 use crossreverse_core::{
     template, BottleStore, GraphicsBackend, LaunchOptions, Launcher, RunMode, RuntimeRegistry,
@@ -383,9 +383,20 @@ enum BottleCmd {
         #[arg(long)]
         default: bool,
         /// WINEDLLOVERRIDES used only during initialisation
-        /// (e.g. "mscoree,mshtml=" skips the Mono/Gecko prompts).
+        /// (e.g. "mscoree,mshtml=" leaves out Wine Mono and Gecko). Implies
+        /// --bare.
         #[arg(long)]
         dll: Option<String>,
+        /// Accept Microsoft's license terms for its redistributables, so new
+        /// bottles come with Visual C++ 2015-2022. Remembered.
+        #[arg(long)]
+        accept_microsoft_terms: bool,
+        /// Also install .NET Framework 4.8 (slow; turns off Wine Mono).
+        #[arg(long, conflicts_with_all = ["bare", "dll"])]
+        dotnet48: bool,
+        /// Do not add Microsoft's packages to this bottle.
+        #[arg(long)]
+        bare: bool,
     },
     /// Show bottle details.
     Info { name: Option<String> },
@@ -760,6 +771,7 @@ impl LaunchArgs {
             log_file: self.log.clone(),
             extra_env,
             workdir: self.workdir.clone(),
+            timeout: None,
             no_upgrade: self.no_upgrade,
             runtime: self.runtime.clone(),
         })
@@ -1143,19 +1155,54 @@ fn bottle_cmd(ctx: &mut Ctx, c: BottleCmd) -> Result<()> {
             description,
             default,
             dll,
+            accept_microsoft_terms,
+            dotnet48,
+            bare,
         } => {
+            if accept_microsoft_terms {
+                base::accept_terms(&ctx.settings)?;
+            }
+            let accepted = accept_microsoft_terms || base::terms_accepted(&ctx.settings);
+            if dotnet48 && !accepted {
+                bail!(
+                    ".NET Framework 4.8 needs Microsoft's license terms ({}); add --accept-microsoft-terms",
+                    base::DOTNET_TERMS_URL
+                );
+            }
             let tpl = template::find(tpl.as_deref().unwrap_or(ctx.settings.default_template()))?;
             eprintln!(
                 "Creating bottle '{name}' ({}); Wine is initialising the prefix...",
                 tpl.description
             );
-            let b = ctx.launcher().create_bottle(
-                &name,
-                tpl,
-                runtime.as_deref(),
-                description.as_deref(),
-                dll.as_deref(),
-            )?;
+            let b = if bare || dll.is_some() {
+                ctx.launcher().create_bottle(
+                    &name,
+                    tpl,
+                    runtime.as_deref(),
+                    description.as_deref(),
+                    dll.as_deref(),
+                )?
+            } else {
+                if !accepted {
+                    eprintln!(
+                        "Visual C++ is not included. To add it to new bottles, accept Microsoft's license terms\n({}) with --accept-microsoft-terms.",
+                        base::VC_TERMS_URL
+                    );
+                }
+                let new = base::NewBottle {
+                    name: &name,
+                    template: tpl,
+                    runtime: runtime.as_deref(),
+                    description: description.as_deref(),
+                };
+                let deps = base::Dependencies {
+                    visual_cpp: accepted,
+                    dotnet48,
+                };
+                let catalog = Catalog::load(&ctx.settings.user_dir);
+                base::create_bottle(&ctx.launcher(), &catalog, &new, deps, &mut cli_progress)?
+                    .bottle
+            };
             if default || ctx.store.default_name()?.is_none() {
                 ctx.store.set_default(&b.name)?;
             }

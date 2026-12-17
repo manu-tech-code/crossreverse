@@ -2,6 +2,7 @@
 //! launcher. The design follows CrossOver's architecture (see
 //! `docs/crossover-architecture.md`) on top of upstream Wine.
 
+pub mod base;
 pub mod bottle;
 pub mod compat;
 pub mod config;

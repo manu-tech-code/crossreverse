@@ -53,7 +53,13 @@ component add | install</code></span></div><div class="tr"><b>Running</b><span><
 <p>Run any command with <code>--help</code> for its options, for example <code>crossreverse bottle archive --help</code>.</p>
 
 <h2 id="examples">Examples</h2>
-<pre class="code"><span class="c"># install Steam into its own bottle</span>
+<pre class="code"><span class="c"># new bottle with Visual C++ (accepts Microsoft's license terms; remembered)</span>
+<span class="p">$</span> crossreverse bottle create &quot;My App&quot; --accept-microsoft-terms
+<span class="c"># add .NET Framework 4.8 too, or skip Microsoft's packages</span>
+<span class="p">$</span> crossreverse bottle create &quot;Legacy&quot; --dotnet48
+<span class="p">$</span> crossreverse bottle create &quot;Plain&quot; --bare
+
+<span class="c"># install Steam into its own bottle</span>
 <span class="p">$</span> crossreverse install steam
 
 <span class="c"># install from your own installer</span>
