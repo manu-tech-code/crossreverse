@@ -22,7 +22,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -104,6 +104,9 @@ pub struct InstallReport {
 pub struct Installer<'a> {
     pub launcher: &'a Launcher<'a>,
     pub catalog: &'a Catalog,
+    /// Longest each Wine step may take; `None` for installs the user
+    /// watches and can finish by hand.
+    pub step_timeout: Option<Duration>,
 }
 
 /// `Z:\path\to\file` for a Unix path (Wine maps Z: to /).
@@ -125,7 +128,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn url_key(url: &str) -> String {
+pub(crate) fn url_key(url: &str) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     h.finalize()
@@ -230,7 +233,27 @@ fn now() -> u64 {
 
 impl<'a> Installer<'a> {
     pub fn new(launcher: &'a Launcher<'a>, catalog: &'a Catalog) -> Self {
-        Installer { launcher, catalog }
+        Installer {
+            launcher,
+            catalog,
+            step_timeout: None,
+        }
+    }
+
+    /// Installs exactly `recipes` into `bottle`: no launchers and no
+    /// `install` hooks (used to build base bottles).
+    pub(crate) fn install_components(
+        &self,
+        bottle: &str,
+        recipes: &[Recipe],
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let mut report = InstallReport::default();
+        for r in recipes {
+            progress(Progress::Step(format!("Installing {}", r.name)));
+            self.install_one(bottle, r, None, &mut report, progress)?;
+        }
+        Ok(())
     }
 
     pub fn install(
@@ -336,9 +359,21 @@ impl<'a> Installer<'a> {
                     "Creating bottle '{name}' ({})",
                     tpl.description
                 )));
-                self.launcher
-                    .create_bottle(name, tpl, req.runtime.as_deref(), Some(&main.name), None)?
-                    .name
+                let new = crate::base::NewBottle {
+                    name,
+                    template: tpl,
+                    runtime: req.runtime.as_deref(),
+                    description: Some(&main.name),
+                };
+                let deps = crate::base::Dependencies {
+                    // Only once the user has accepted Microsoft's terms.
+                    visual_cpp: crate::base::terms_accepted(self.launcher.settings),
+                    dotnet48: false,
+                };
+                let created =
+                    crate::base::create_bottle(self.launcher, self.catalog, &new, deps, progress)?;
+                report.warnings.extend(created.warnings);
+                created.bottle.name
             }
         };
         report.bottle = bottle_name.clone();
@@ -418,7 +453,8 @@ impl<'a> Installer<'a> {
         Ok(report)
     }
 
-    fn run(&self, bottle: &str, mode: RunMode, opts: LaunchOptions) -> Result<i32> {
+    fn run(&self, bottle: &str, mode: RunMode, mut opts: LaunchOptions) -> Result<i32> {
+        opts.timeout = self.step_timeout;
         let p = self.launcher.prepare(Some(bottle), mode, &opts)?;
         let status = self.launcher.execute(p)?;
         Ok(status.code().unwrap_or(-1))
@@ -687,7 +723,9 @@ impl<'a> Installer<'a> {
                 )));
                 self.set_winver(bottle_name, w)?;
             }
+            let builtins = set_aside_builtins(&bottle, &r.replace_builtin)?;
             let ran = self.run_installer(bottle_name, r, spec, &file, progress);
+            restore_builtins(&builtins)?;
             if spec.winver.is_some() {
                 let back = r
                     .winver
@@ -812,6 +850,44 @@ impl<'a> Installer<'a> {
         b.save()?;
         Ok(())
     }
+}
+
+/// Where Wine's own copy of a DLL waits while an installer runs.
+const ASIDE: &str = "cr-builtin";
+
+/// Wine marks its own DLLs with this text in the DOS stub.
+fn is_wine_builtin(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path).is_ok_and(|f| f.take(4096).read_to_end(&mut head).is_ok())
+        && head.windows(16).any(|w| w == b"Wine builtin DLL")
+}
+
+/// Moves Wine's copies of `dlls` out of the way; returns where they were.
+fn set_aside_builtins(bottle: &Bottle, dlls: &[String]) -> Result<Vec<PathBuf>> {
+    let mut moved = Vec::new();
+    for dir in ["windows/system32", "windows/syswow64"] {
+        for dll in dlls {
+            let path = bottle.drive_c().join(dir).join(dll);
+            if is_wine_builtin(&path) {
+                fs::rename(&path, path.with_extension(ASIDE)).at(&path)?;
+                moved.push(path);
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// Puts back each copy the installer did not replace.
+fn restore_builtins(moved: &[PathBuf]) -> Result<()> {
+    for path in moved {
+        let aside = path.with_extension(ASIDE);
+        if path.exists() {
+            fs::remove_file(&aside).at(&aside)?;
+        } else {
+            fs::rename(&aside, path).at(&aside)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `code` is one of the Windows exit codes in `ok`. Wine hands Unix

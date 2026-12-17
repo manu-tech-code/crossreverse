@@ -20,3 +20,9 @@ winver = "win7"
 
 [verify]
 files = ['C:\windows\Microsoft.NET\Framework\v4.0.30319\clr.dll']
+# The 4.8 installer does not supply mscoree.dll (.NET 4.0 does). Left as
+# Wine's copy, "mscoree=n" would leave the bottle with no .NET at all.
+native_dlls = [
+    'C:\windows\system32\mscoree.dll',
+    'C:\windows\syswow64\mscoree.dll',
+]

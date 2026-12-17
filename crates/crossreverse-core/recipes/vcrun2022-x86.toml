@@ -6,6 +6,22 @@ description = "C/C++ runtime libraries needed by many 32-bit programs."
 homepage = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
 notes = "Downloaded from Microsoft's permanent link. No checksum is pinned because the file is updated in place."
 
+# Without these Wine keeps loading its own copies after the install.
+replace_builtin = [
+    "concrt140.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll",
+    "vccorlib140.dll",
+    "vcamp140.dll",
+    "vcomp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+]
+dll_overrides = { concrt140 = "native,builtin", msvcp140 = "native,builtin", msvcp140_1 = "native,builtin", msvcp140_2 = "native,builtin", msvcp140_atomic_wait = "native,builtin", msvcp140_codecvt_ids = "native,builtin", vccorlib140 = "native,builtin", vcamp140 = "native,builtin", vcomp140 = "native,builtin", vcruntime140 = "native,builtin", vcruntime140_1 = "native,builtin" }
+
 [installer]
 url = "https://aka.ms/vs/17/release/vc_redist.x86.exe"
 file_name = "vc_redist.x86.exe"

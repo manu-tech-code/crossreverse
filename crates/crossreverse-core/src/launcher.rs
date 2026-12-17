@@ -59,6 +59,9 @@ pub struct LaunchOptions {
     /// Extra environment variables, highest priority (`--env K=V`).
     pub extra_env: Vec<(String, String)>,
     pub workdir: Option<PathBuf>,
+    /// Stop waiting for an attached program after this long and report it
+    /// as failed (setup steps that must not hang). `None` waits for ever.
+    pub timeout: Option<Duration>,
     /// Skip the runtime-changed `wineboot -u`.
     pub no_upgrade: bool,
     /// Override the runtime for this launch only.
@@ -133,6 +136,8 @@ pub struct PreparedLaunch {
     /// High-resolution (Retina) mode to write into the prefix registry.
     pub retina_update: Option<bool>,
     pub warnings: Vec<String>,
+    /// See [`LaunchOptions::timeout`].
+    pub timeout: Option<Duration>,
 }
 
 /// The Unix file a run mode will execute, for import inspection.
@@ -462,6 +467,7 @@ impl<'a> Launcher<'a> {
             .then_some(want_retina);
         let workdir = resolve_workdir(opts.workdir.as_deref(), &bottle);
         Ok(PreparedLaunch {
+            timeout: opts.timeout,
             bottle,
             runtime,
             requested_backend: requested,
@@ -737,6 +743,17 @@ impl<'a> Launcher<'a> {
                 });
             }
             status
+        } else if let Some(limit) = p.timeout {
+            let Some(status) = wait_limited(&mut child, limit, &p.argv[0])? else {
+                return Err(Error::CommandFailed {
+                    command: launch_label(&p.argv),
+                    status: format!(
+                        "timed out after {} minutes and was stopped",
+                        limit.as_secs() / 60
+                    ),
+                });
+            };
+            Some(status)
         } else {
             Some(child.wait().at(&p.argv[0])?)
         };
@@ -768,6 +785,31 @@ impl<'a> Launcher<'a> {
         description: Option<&str>,
         dll_overrides: Option<&str>,
     ) -> Result<Bottle> {
+        let bottle =
+            self.create_prefix(name, template, runtime_name, description, dll_overrides)?;
+        self.run_create_hooks(&bottle, template);
+        Ok(bottle)
+    }
+
+    pub(crate) fn run_create_hooks(&self, b: &Bottle, template: &Template) {
+        log_hook_problems(
+            b,
+            crate::hooks::run(
+                &self.settings.user_dir,
+                &b.path,
+                &b.name,
+                "create",
+                &[template.id],
+            ),
+        );
+    }
+
+    /// The runtime a new bottle would use, if it can run `template`.
+    pub(crate) fn runtime_for_new(
+        &self,
+        template: &Template,
+        runtime_name: Option<&str>,
+    ) -> Result<WineRuntime> {
         let runtime = self
             .runtimes
             .resolve(runtime_name, self.settings.default_runtime())?;
@@ -778,24 +820,70 @@ impl<'a> Launcher<'a> {
                 runtime.layout.as_str()
             )));
         }
+        Ok(runtime)
+    }
+
+    /// [`Self::create_bottle`] without the user's `create` hooks. With no
+    /// `dll_overrides`, Wine Mono and Gecko are installed when the runtime
+    /// ships them.
+    pub(crate) fn create_prefix(
+        &self,
+        name: &str,
+        template: &Template,
+        runtime_name: Option<&str>,
+        description: Option<&str>,
+        dll_overrides: Option<&str>,
+    ) -> Result<Bottle> {
+        let runtime = self.runtime_for_new(template, runtime_name)?;
+        let skip = init_overrides(&runtime);
+        let dll_overrides = dll_overrides.or(skip.as_deref());
         let path = self.store.create_dir(name)?;
         let result = self.init_bottle(name, &path, template, &runtime, description, dll_overrides);
-        match &result {
-            Ok(b) => log_hook_problems(
-                b,
-                crate::hooks::run(
-                    &self.settings.user_dir,
-                    &b.path,
-                    &b.name,
-                    "create",
-                    &[template.id],
-                ),
-            ),
-            Err(_) => {
-                let _ = fs::remove_dir_all(&path);
-            }
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&path);
         }
         result
+    }
+
+    /// Sets the bottle's Windows version and waits for it to be written.
+    pub(crate) fn set_windows_version(&self, name: &str, version: &str) -> Result<()> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let p = self.prepare(
+            Some(name),
+            RunMode::Exe {
+                program: "winecfg".into(),
+                args: vec!["-v".into(), version.into()],
+            },
+            &opts,
+        )?;
+        run_checked(&p, "winecfg -v")?;
+        wait_wineserver(&p)
+    }
+
+    /// Waits for the bottle's Wine processes to finish; with `kill`, ends
+    /// them first.
+    pub(crate) fn shut_down(&self, name: &str, kill: bool) -> Result<()> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let mut p = self.prepare(
+            Some(name),
+            RunMode::Wineserver {
+                args: vec!["-k".into()],
+            },
+            &opts,
+        )?;
+        if kill {
+            // Fails when nothing is running, which is fine.
+            let mut child = spawn(&p)?;
+            wait_limited(&mut child, WINESERVER_FLUSH_TIMEOUT, &p.argv[0])?;
+        }
+        p.argv.truncate(1);
+        wait_wineserver(&p)
     }
 
     fn init_bottle(
@@ -886,6 +974,22 @@ impl<'a> Launcher<'a> {
         bottle.save()?;
         Ok(bottle)
     }
+}
+
+/// `WINEDLLOVERRIDES` for `wineboot --init`: turns off the Mono and Gecko
+/// steps a runtime does not ship, which would otherwise stop at a download
+/// prompt.
+fn init_overrides(rt: &WineRuntime) -> Option<String> {
+    let ships = |name: &str| {
+        fs::read_dir(rt.root.join("share/wine").join(name))
+            .is_ok_and(|mut entries| entries.next().is_some())
+    };
+    let off: Vec<&str> = [("mono", "mscoree"), ("gecko", "mshtml")]
+        .into_iter()
+        .filter(|(dir, _)| !ships(dir))
+        .map(|(_, dll)| dll)
+        .collect();
+    (!off.is_empty()).then(|| format!("{}=", off.join(",")))
 }
 
 /// Hook failures never abort; they are appended to desktopdata/hooks.log.
@@ -1505,6 +1609,26 @@ echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe
         assert!(fs::read_to_string(&log)
             .unwrap()
             .contains("EmulateModeset /t REG_SZ /d n /f"));
+    }
+
+    #[test]
+    fn a_stuck_program_is_stopped_at_the_time_limit() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(&e, "case \"$1\" in setup.exe) exec sleep 30;; esac");
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let opts = LaunchOptions {
+            timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let run = RunMode::Exe {
+            program: "setup.exe".into(),
+            args: vec![],
+        };
+        let p = l.prepare(Some("b"), run, &opts).unwrap();
+        let began = Instant::now();
+        let error = l.execute(p).unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

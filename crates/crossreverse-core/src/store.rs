@@ -306,29 +306,7 @@ impl BottleStore {
             return Err(Error::BottleExists(to_name.to_string()));
         }
         let dest = from.parent().expect("bottle has a parent").join(to_name);
-        let cloned = std::process::Command::new("/bin/cp")
-            .arg("-cR")
-            .arg(&from)
-            .arg(&dest)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !cloned {
-            let _ = fs::remove_dir_all(&dest);
-            let st = std::process::Command::new("/bin/cp")
-                .arg("-R")
-                .arg(&from)
-                .arg(&dest)
-                .output()
-                .at("/bin/cp")?;
-            if !st.status.success() {
-                let _ = fs::remove_dir_all(&dest);
-                return Err(Error::CommandFailed {
-                    command: "cp -R".into(),
-                    status: String::from_utf8_lossy(&st.stderr).trim().to_string(),
-                });
-            }
-        }
+        clone_tree(&from, &dest)?;
         let _ = fs::remove_file(dest.join(crate::lock::LOCK_FILE));
         let _ = fs::remove_file(dest.join("desktopdata/launchers.json"));
         let mut b = Bottle::open(to_name, &dest)?;
@@ -336,6 +314,35 @@ impl BottleStore {
         b.save()?;
         Ok(b)
     }
+}
+
+/// Copies the contents of directory `from` to `to`, as APFS clones when the
+/// volume allows. Symlinks stay symlinks. A failed copy leaves no `to`.
+pub(crate) fn clone_tree(from: &Path, to: &Path) -> Result<()> {
+    // `from/.` copies the contents whether or not `to` already exists.
+    let source = from.join(".");
+    let copy = |flags: &str| {
+        fs::create_dir_all(to).at(to)?;
+        std::process::Command::new("/bin/cp")
+            .arg(flags)
+            .arg(&source)
+            .arg(to)
+            .output()
+            .at("/bin/cp")
+    };
+    if copy("-cRp")?.status.success() {
+        return Ok(());
+    }
+    let _ = fs::remove_dir_all(to);
+    let out = copy("-Rp")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let _ = fs::remove_dir_all(to);
+    Err(Error::CommandFailed {
+        command: "cp -R".into(),
+        status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    })
 }
 
 #[cfg(test)]
