@@ -1,0 +1,415 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d0c2145..d9c19c8 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1630,6 +1630,9 @@ static NTSTATUS alloc_thread_tls(void)
+         TRACE( "slot %u: %u/%lu bytes at %p\n", i, size, dir->SizeOfZeroFill, pointers[i] );
+     }
+     NtCurrentTeb()->ThreadLocalStoragePointer = pointers;
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    __asm__ volatile( "movq %0,%%gs:0x58" :: "r" (pointers) );
++#endif
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -4963,3 +4966,10 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+     if (reason == DLL_PROCESS_ATTACH) LdrDisableThreadCalloutsForDll( inst );
+     return TRUE;
+ }
++
++#if defined(__x86_64__) && !defined(__arm64ec__)
++NTSTATUS WINAPI wine_unix_call_export( unixlib_handle_t handle, unsigned int code, void *args )
++{
++    return __wine_unix_call_dispatcher( handle, code, args );
++}
++#endif
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 14608fd..e1252a9 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1775,6 +1775,7 @@
+ @ stdcall __wine_ctrl_routine(ptr)
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
++@ stdcall -private -arch=x86_64 __wine_unix_call(int64 long ptr) wine_unix_call_export
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
+ @ extern -private __wine_unixlib_handle
+ 
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index 6d8d364..f3a7249 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -496,7 +496,8 @@ __ASM_GLOBAL_FUNC( KiUserCallbackDispatcher,
+                    "movl 0x28(%rsp),%edx\n\t"  /* len */
+                    "movl 0x2c(%rsp),%r8d\n\t"  /* id */
+ #ifdef __WINE_PE_BUILD
+-                   "movq %gs:0x60,%rax\n\t"     /* peb */
++                   "movq %gs:0x30,%rax\n\t"
++                   "movq 0x60(%rax),%rax\n\t"     /* peb */
+                    "movq 0x58(%rax),%rax\n\t"   /* peb->KernelCallbackTable */
+                    "call *(%rax,%r8,8)\n\t"     /* KernelCallbackTable[id] */
+                    ".seh_handler " __ASM_NAME("user_callback_handler") ", @except\n\t"
+@@ -906,7 +907,8 @@ __ASM_GLOBAL_FUNC( RtlRaiseException,
+                    "movq %rax,0xf8(%rdx)\n\t"   /* context->Rip */
+                    "movq %rax,0x10(%rcx)\n\t"   /* rec->ExceptionAddress */
+                    "movl $1,%r8d\n\t"
+-                   "movq %gs:0x60,%rax\n\t"     /* Peb */
++                   "movq %gs:0x30,%rax\n\t"
++                   "movq 0x60(%rax),%rax\n\t"     /* Peb */
+                    "cmpb $0,0x02(%rax)\n\t"     /* BeingDebugged */
+                    "jne 1f\n\t"
+                    "call " __ASM_NAME("dispatch_exception") "\n"
+@@ -1150,7 +1152,8 @@ __ASM_GLOBAL_FUNC( DbgUiRemoteBreakin,
+                    ".seh_stackalloc 0x28\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler DbgUiRemoteBreakin_handler, @except\n\t"
+-                   "mov %gs:0x60,%rax\n\t"
++                   "mov %gs:0x30,%rax\n\t"
++                   "movq 0x60(%rax),%rax\n\t"
+                    "cmpb $0,2(%rax)\n\t"
+                    "je 1f\n\t"
+                    "call " __ASM_NAME("DbgBreakPoint") "\n"
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index adfab3b..b3de8a3 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -752,7 +752,7 @@ static inline struct thread_data *init_handler( void *sigcontext )
+     amd64_data->syscall_dispatch = 0; /* SYSCALL_DISPATCH_FILTER_ALLOW */
+     if (fs32_sel) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
+ #elif defined __APPLE__
+-    _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
++    if (amd64_data->pthread_teb) _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
+ 
+     /* When in a syscall, CS will be the kernel's selector (0x07, SYSCALL_CS in xnu source)
+      * instead of the user selector (cs64_sel: 0x2b, USER64_CS).
+@@ -783,7 +783,8 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
+         if (fs32_sel) __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
+     }
+ #elif defined __APPLE__
+-    if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
++    if (amd64_data->pthread_teb &&
++        !is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
+         !is_inside_syscall( data, RSP_sig(sigcontext )))
+         _thread_set_tsd_base( (uint64_t)data->teb );
+ #endif
+@@ -1643,12 +1644,19 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
+                    "movw %ax,%fs\n"
+                    "1:\n\t"
+ #elif defined __APPLE__
++                   "cmpq $0,0x320(%r13)\n\t"
++                   "jne 7f\n\t"
++                   "movq 0x58(%r13),%rax\n\t"  /* teb->ThreadLocalStoragePointer */
++                   "movq %rax,%gs:0x58\n\t"
++                   "jmp 8f\n"
++                   "7:\n\t"
+                    "movq %rcx,%r10\n\t"
+                    "movq %r13,%rdi\n\t"
+                    "xorl %esi,%esi\n\t"
+                    "movl $0x3000003,%eax\n\t"  /* _thread_set_tsd_base */
+                    "syscall\n\t"
+                    "movq %r10,%rcx\n\t"
++                   "8:\n\t"
+ #endif
+                    "movq 0x330(%r13),%r10\n\t" /* amd64_thread_data()->instrumentation_callback */
+                    "movq (%r10),%r10\n\t"
+@@ -2895,7 +2903,13 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+ #elif defined(__NetBSD__)
+     sysarch( X86_64_SET_GSBASE, &teb );
+ #elif defined (__APPLE__)
+-    thread_data->pthread_teb = mac_thread_gsbase();
++    if (getenv( "CR_SHARED_GS" ) && !get_wow_teb( teb ))
++    {
++        thread_data->pthread_teb = NULL;
++        __asm__ volatile( "movq %0,%%gs:0x30" :: "r" (teb) );
++        __asm__ volatile( "movq %0,%%gs:0x58" :: "r" (teb->ThreadLocalStoragePointer) );
++    }
++    else thread_data->pthread_teb = mac_thread_gsbase();
+ #else
+ # error Please define setting %gs for your architecture
+ #endif
+@@ -3005,7 +3019,8 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
+  */
+ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_gs_load") ":\n\t"
+-                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
+                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
+                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
+@@ -3130,11 +3145,14 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "leaq -0x98(%rbp),%rcx\n"
+                    "2:\n\t"
+ #elif defined __APPLE__
++                   "cmpq $0,0x320(%r13)\n\t"
++                   "je 7f\n\t"
+                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
+                    "xorl %esi,%esi\n\t"
+                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
+                    "syscall\n\t"
+                    "leaq -0x98(%rbp),%rcx\n"
++                   "7:\n\t"
+ #endif
+                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
+                    "movl 0xb0(%rcx),%eax\n\t"      /* frame->syscall_id */
+@@ -3188,6 +3206,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+ # endif
+                    "1:\n\t"
+ #elif defined __APPLE__
++                   "cmpq $0,0x320(%r13)\n\t"
++                   "jne 7f\n\t"
++                   "movq 0x58(%r13),%rdx\n\t"  /* teb->ThreadLocalStoragePointer */
++                   "movq %rdx,%gs:0x58\n\t"
++                   "jmp 8f\n"
++                   "7:\n\t"
+                    "movq %rax,%r8\n\t"
+                    "movq %rcx,%rdx\n\t"
+                    "movq %r13,%rdi\n\t"            /* teb */
+@@ -3196,6 +3220,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "syscall\n\t"
+                    "movq %rdx,%rcx\n\t"
+                    "movq %r8,%rax\n\t"
++                   "8:\n\t"
+ #endif
+                    "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
+                    "testl $0x48,%edx\n\t"          /* CONTEXT_FLOATING_POINT | CONTEXT_XSTATE */
+@@ -3284,7 +3309,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "popfq\n\t"
+                    "iretq\n"
+                    /* RESTORE_FLAGS_INSTRUMENTATION */
+-                   "2:\tmovq %gs:0x330,%r10\n\t"  /* amd64_thread_data()->instrumentation_callback */
++                   "2:\tmovq %gs:0x30,%r10\n\t"
++                   "movq 0x330(%r10),%r10\n\t"  /* amd64_thread_data()->instrumentation_callback */
+                    "movq (%r10),%r10\n\t"
+                    "test %r10,%r10\n\t"
+                    "jz 3b\n\t"
+@@ -3343,7 +3369,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
+                    "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
+ 
+ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_instrumentation,
+-                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
+                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
+                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
+@@ -3361,7 +3388,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_instrumentation,
+ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "movq %rcx,%r10\n\t"
+                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_gs_load") ":\n\t"
+-                   "movq %gs:0x378,%rcx\n\t"       /* thread_data->syscall_frame */
++                   "movq %gs:0x30,%rcx\n\t"
++                   "movq 0x378(%rcx),%rcx\n\t"    /* thread_data->syscall_frame */
+                    "popq 0x70(%rcx)\n\t"           /* frame->rip */
+                    __ASM_CFI(".cfi_adjust_cfa_offset -8\n\t")
+                    __ASM_CFI_REG_IS_AT2(rip, rcx, 0xf0,0x00)
+@@ -3446,10 +3474,13 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "popq %r8\n\t"
+                    "2:\n\t"
+ #elif defined __APPLE__
++                   "cmpq $0,0x320(%r13)\n\t"
++                   "je 7f\n\t"
+                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
+                    "xorl %esi,%esi\n\t"
+                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
+                    "syscall\n\t"
++                   "7:\n\t"
+ #endif
+                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
+                    "movq %r8,%rdi\n\t"             /* args */
+@@ -3484,6 +3515,13 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+ # endif
+                    "1:\n\t"
+ #elif defined __APPLE__
++                   "cmpq $0,0x320(%r13)\n\t"
++                   "jne 7f\n\t"
++                   "movq 0x58(%r13),%rdx\n\t"  /* teb->ThreadLocalStoragePointer */
++                   "movq %rdx,%gs:0x58\n\t"
++                   "movq 0x60(%rcx),%r14\n\t"
++                   "jmp 8f\n"
++                   "7:\n\t"
+                    "movq %rax,%rdx\n\t"
+                    "movq %rcx,%r14\n\t"
+                    "movq %r13,%rdi\n\t"            /* teb */
+@@ -3493,6 +3531,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "movq %r14,%rcx\n\t"
+                    "movq %rdx,%rax\n\t"
+                    "movq 0x60(%rcx),%r14\n\t"
++                   "8:\n\t"
+ #endif
+                    "movq 0x58(%rcx),%r13\n\t"
+                    "movq 0x28(%rcx),%rdi\n\t"
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 1aeeea8..c467419 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2188,3 +2188,169 @@ void init_win_context(void)
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
+ }
++
++
++/***********************************************************************
++ * CrossReverse: the function table Apple's D3DMetal (and DXMT) look up by
++ * name, "macdrv_functions". The window and Metal entries are Mac functions;
++ * the Windows entries from 0x50 on are called with the Windows convention.
++ */
++struct d3dmetal_win_data
++{
++    HWND                    hwnd;
++    WineWindow             *cocoa_window;
++    WineContentView        *cocoa_view;
++    WineContentView        *client_cocoa_view;
++    struct macdrv_win_data *real;
++};
++
++extern void OnMainThread(dispatch_block_t block);
++
++static __thread struct d3dmetal_win_data d3dmetal_data;
++
++static void d3dmetal_init_display_devices(BOOL force)
++{
++}
++
++static struct d3dmetal_win_data *d3dmetal_get_win_data(HWND hwnd)
++{
++    struct macdrv_win_data *data = get_win_data(hwnd);
++
++    if (!data) return NULL;
++    if (!data->client_view)
++    {
++        RECT rect = data->rects.client;
++
++        OffsetRect(&rect, -rect.left, -rect.top);
++        if ((data->client_view = macdrv_create_view(cgrect_from_rect(rect))))
++        {
++            macdrv_set_view_superview(data->client_view, NULL, data->cocoa_window, NULL, NULL);
++            macdrv_set_view_hidden(data->client_view, FALSE);
++        }
++    }
++    d3dmetal_data.hwnd = hwnd;
++    d3dmetal_data.cocoa_window = data->cocoa_window;
++    d3dmetal_data.cocoa_view = data->client_view;
++    d3dmetal_data.client_cocoa_view = data->client_view;
++    d3dmetal_data.real = data;
++    return &d3dmetal_data;
++}
++
++static void d3dmetal_release_win_data(struct d3dmetal_win_data *data)
++{
++    if (data) release_win_data(data->real);
++}
++
++/* Registry settings are optional to D3DMetal: report that none exist. */
++static LONG WINAPI d3dmetal_RegQueryValueExA(void *key, const char *name, DWORD *res, DWORD *type, BYTE *data, DWORD *size)
++{
++    return ERROR_FILE_NOT_FOUND;
++}
++
++static LONG WINAPI d3dmetal_RegSetValueExA(void *key, const char *name, DWORD res, DWORD type, const BYTE *data, DWORD size)
++{
++    return ERROR_SUCCESS;
++}
++
++static LONG WINAPI d3dmetal_RegOpenKeyExA(void *key, const char *subkey, DWORD options, DWORD access, void **result)
++{
++    return ERROR_FILE_NOT_FOUND;
++}
++
++static LONG WINAPI d3dmetal_RegCreateKeyExA(void *key, const char *subkey, DWORD res, char *class, DWORD options,
++                                            DWORD access, void *security, void **result, DWORD *disposition)
++{
++    return ERROR_FILE_NOT_FOUND;
++}
++
++static LONG WINAPI d3dmetal_RegCloseKey(void *key)
++{
++    return ERROR_SUCCESS;
++}
++
++static BOOL WINAPI d3dmetal_EnumDisplayMonitors(HDC hdc, RECT *clip, MONITORENUMPROC proc, LPARAM param)
++{
++    RECT rect = {0, 0, 1, 1};
++    HMONITOR monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTOPRIMARY);
++    MONITORINFO info = {sizeof(info)};
++
++    if (!NtUserGetMonitorInfo(monitor, &info)) return FALSE;
++    proc(monitor, hdc, &info.rcMonitor, param);
++    return TRUE;
++}
++
++static BOOL WINAPI d3dmetal_GetMonitorInfoA(HMONITOR monitor, MONITORINFO *info)
++{
++    MONITORINFO tmp = {sizeof(tmp)};
++
++    if (!NtUserGetMonitorInfo(monitor, &tmp)) return FALSE;
++    info->rcMonitor = tmp.rcMonitor;
++    info->rcWork = tmp.rcWork;
++    info->dwFlags = tmp.dwFlags;
++    return TRUE;
++}
++
++/* Changing windows sends messages, which is not safe from this context yet. */
++static BOOL WINAPI d3dmetal_AdjustWindowRectEx(RECT *rect, DWORD style, BOOL menu, DWORD ex_style)
++{
++    return TRUE;
++}
++
++static LONG_PTR WINAPI d3dmetal_GetWindowLongPtrW(HWND hwnd, int offset)
++{
++    return NtUserGetWindowLongPtrW(hwnd, offset);
++}
++
++static BOOL WINAPI d3dmetal_GetWindowRect(HWND hwnd, RECT *rect)
++{
++    return NtUserGetWindowRect(hwnd, rect, NtUserGetDpiForWindow(hwnd));
++}
++
++static BOOL WINAPI d3dmetal_MoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint)
++{
++    return TRUE;
++}
++
++static BOOL WINAPI d3dmetal_SetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags)
++{
++    return TRUE;
++}
++
++static int WINAPI d3dmetal_GetSystemMetrics(int index)
++{
++    return NtUserGetSystemMetrics(index);
++}
++
++static LONG_PTR WINAPI d3dmetal_SetWindowLongPtrW(HWND hwnd, int offset, LONG_PTR value)
++{
++    return NtUserGetWindowLongPtrW(hwnd, offset);
++}
++
++__attribute__((visibility("default"))) void *macdrv_functions[] =
++{
++    d3dmetal_init_display_devices,
++    d3dmetal_get_win_data,
++    d3dmetal_release_win_data,
++    macdrv_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    macdrv_view_create_metal_view,
++    macdrv_view_get_metal_layer,
++    macdrv_view_release_metal_view,
++    OnMainThread,
++    d3dmetal_RegQueryValueExA,
++    d3dmetal_RegSetValueExA,
++    d3dmetal_RegOpenKeyExA,
++    d3dmetal_RegCreateKeyExA,
++    d3dmetal_RegCloseKey,
++    d3dmetal_EnumDisplayMonitors,
++    d3dmetal_GetMonitorInfoA,
++    d3dmetal_AdjustWindowRectEx,
++    d3dmetal_GetWindowLongPtrW,
++    d3dmetal_GetWindowRect,
++    d3dmetal_MoveWindow,
++    d3dmetal_SetWindowPos,
++    d3dmetal_GetSystemMetrics,
++    d3dmetal_SetWindowLongPtrW,
++    NULL
++};
