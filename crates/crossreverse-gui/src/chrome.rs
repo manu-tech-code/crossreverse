@@ -11,6 +11,8 @@ const BAR_HEIGHT: f32 = 60.0;
 const STRIPE_HEIGHT: f32 = 6.0;
 /// Height of the whole header.
 pub const HEADER_HEIGHT: f32 = BAR_HEIGHT + STRIPE_HEIGHT;
+/// Width the window keys take at the bar's left end (3 keys, gaps, margins).
+const KEYS_WIDTH: f32 = 100.0;
 /// Width of the right-hand sidebar.
 pub const ASIDE_WIDTH: f32 = 332.0;
 
@@ -28,6 +30,119 @@ impl App {
             .clone()
             .filter(|n| self.bottle(n).is_some())
             .or_else(|| self.bottles.first().map(|b| b.name.clone()))
+    }
+
+    /// Zooms the window between its size and the screen, as the green
+    /// button does.
+    fn toggle_zoom(ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    /// The window's own close, minimise and zoom keys, at the bar's left
+    /// end (the native buttons are switched off in `main`). Flat squares
+    /// like every other control: close is lane yellow, the others steel.
+    fn window_keys(ui: &mut Ui, bar: egui::Rect) {
+        #[derive(Clone, Copy)]
+        enum Key {
+            Close,
+            Minimize,
+            Zoom,
+        }
+        let focused = ui.ctx().input(|i| i.focused);
+        let p = Palette::of(ui);
+        let size = 20.0;
+        for (n, (key, label)) in [
+            (Key::Close, "Close"),
+            (Key::Minimize, "Minimize"),
+            (Key::Zoom, "Zoom"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(
+                    bar.left() + 14.0 + n as f32 * (size + 6.0),
+                    bar.center().y - size / 2.0,
+                ),
+                Vec2::splat(size),
+            );
+            let resp = ui
+                .interact(r, ui.scope_id().with(("window-key", label)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+            });
+            let down = resp.is_pointer_button_down_on();
+            let (mut fill, mut glyph) = match key {
+                Key::Close => (p.yellow, Color32::from_rgb(31, 35, 38)),
+                _ => (
+                    Color32::from_rgb(58, 65, 71),
+                    Color32::from_rgb(211, 210, 205),
+                ),
+            };
+            if resp.hovered() {
+                fill = match key {
+                    Key::Close => Color32::from_rgb(255, 215, 51),
+                    _ => Color32::from_rgb(76, 84, 91),
+                };
+            }
+            if down {
+                fill = match key {
+                    Key::Close => Color32::from_rgb(214, 175, 0),
+                    _ => Color32::from_rgb(44, 50, 55),
+                };
+            }
+            if !focused && !resp.hovered() {
+                // Like the native buttons, step back when the window is not in front.
+                fill = match key {
+                    Key::Close => Color32::from_rgb(120, 106, 40),
+                    _ => Color32::from_rgb(46, 51, 56),
+                };
+                glyph = Color32::from_rgb(140, 146, 150);
+            }
+            let painter = ui.painter();
+            painter.rect_filled(r, CornerRadius::same(3), fill);
+            // The 2px shade along the bottom edge.
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 2.0), r.max),
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 3,
+                    se: 3,
+                },
+                Color32::from_black_alpha(70),
+            );
+            let c = r.center() - Vec2::new(0.0, 1.0);
+            let s = Stroke::new(2.0, glyph);
+            match key {
+                Key::Close => {
+                    painter.line_segment([c + Vec2::splat(-3.5), c + Vec2::splat(3.5)], s);
+                    painter.line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], s);
+                }
+                Key::Minimize => {
+                    painter.line_segment([c + Vec2::new(-4.0, 0.0), c + Vec2::new(4.0, 0.0)], s);
+                }
+                Key::Zoom => {
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(c, Vec2::splat(8.0)),
+                        CornerRadius::ZERO,
+                        s,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            if resp.clicked() {
+                let ctx = ui.ctx();
+                match key {
+                    Key::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Key::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    Key::Zoom => Self::toggle_zoom(ctx),
+                }
+            }
+        }
     }
 
     pub(crate) fn header(&mut self, ui: &mut Ui) {
@@ -53,14 +168,22 @@ impl App {
             );
             x += 60.0;
         }
-        // The traffic lights sit at the left edge; the bar moves the window.
-        let drag = ui.interact(rect, ui.scope_id().with("header-drag"), Sense::drag());
+        // The bar moves the window; a double click zooms it, as a title bar does.
+        let drag = ui.interact(
+            rect,
+            ui.scope_id().with("header-drag"),
+            Sense::click_and_drag(),
+        );
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        if drag.double_clicked() {
+            Self::toggle_zoom(ui.ctx());
+        }
+        Self::window_keys(ui, rect);
 
         let logo = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 88.0, rect.center().y - 16.0),
+            egui::pos2(rect.left() + KEYS_WIDTH, rect.center().y - 16.0),
             Vec2::splat(32.0),
         );
         brand_mark(ui.painter(), logo);
