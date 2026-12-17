@@ -161,6 +161,8 @@ fn components(catalog: &Catalog, arch: WineArch, dotnet48: bool) -> Result<Vec<R
         ids.push("vcrun2022");
     }
     if dotnet48 {
+        // 4.0 first: it puts the native mscoree.dll in place, which 4.8 needs.
+        ids.push("dotnet40");
         ids.push("dotnet48");
     }
     ids.iter()
@@ -569,10 +571,13 @@ esac\nexit 0\n"
                 .map(|r| r.id)
                 .collect()
         };
-        assert_eq!(c(WineArch::Win32), ["vcrun2022-x86", "dotnet48"]);
+        assert_eq!(
+            c(WineArch::Win32),
+            ["vcrun2022-x86", "dotnet40", "dotnet48"]
+        );
         assert_eq!(
             c(WineArch::Win64),
-            ["vcrun2022-x86", "vcrun2022", "dotnet48"]
+            ["vcrun2022-x86", "vcrun2022", "dotnet40", "dotnet48"]
         );
     }
 

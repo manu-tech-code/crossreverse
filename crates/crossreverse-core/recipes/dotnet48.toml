@@ -5,7 +5,7 @@ component = true
 description = "The .NET Framework 4.8 runtime, for programs that do not run on Wine Mono."
 homepage = "https://dotnet.microsoft.com/download/dotnet-framework/net48"
 notes = "Large download; installation takes several minutes. Wine Mono is disabled in the bottle (mscoree native)."
-dependencies = ["vcrun2022-x86"]
+dependencies = ["vcrun2022-x86", "dotnet40"]
 dll_overrides = { mscoree = "n" }
 
 [installer]
@@ -13,15 +13,17 @@ url = "https://download.visualstudio.microsoft.com/download/pr/7afca223-55d2-470
 sha256 = "95889d6de3f2070c07790ad6cf2000d33d9a1bdfc6a381725ab82ab1c314fd53"
 file_name = "ndp48-x86-x64-allos-enu.exe"
 args = ["/q", "/norestart"]
-dll_overrides = "mscoree=n"
+# mscorsvw.exe is disabled: ngen.exe and it deadlock at the end of the install.
+dll_overrides = "mscoree=n;mscorsvw.exe=d"
 ok_exit_codes = [0, 3010]
 # On Windows 10 the installer believes 4.8 is built in and installs nothing.
 winver = "win7"
 
 [verify]
 files = ['C:\windows\Microsoft.NET\Framework\v4.0.30319\clr.dll']
-# The 4.8 installer does not supply mscoree.dll (.NET 4.0 does). Left as
-# Wine's copy, "mscoree=n" would leave the bottle with no .NET at all.
+# The 4.8 installer does not supply mscoree.dll; the dotnet40 recipe it
+# depends on does. Left as Wine's copy, "mscoree=n" would leave the bottle
+# with no .NET at all.
 native_dlls = [
     'C:\windows\system32\mscoree.dll',
     'C:\windows\syswow64\mscoree.dll',

@@ -423,6 +423,7 @@ const BUILTIN: &[(&str, &str)] = &[
         "vcrun2022-x86.toml",
         include_str!("../recipes/vcrun2022-x86.toml"),
     ),
+    ("dotnet40.toml", include_str!("../recipes/dotnet40.toml")),
     ("dotnet48.toml", include_str!("../recipes/dotnet48.toml")),
     ("steam.toml", include_str!("../recipes/steam.toml")),
     ("7zip.toml", include_str!("../recipes/7zip.toml")),
@@ -610,6 +611,10 @@ mod tests {
         assert_eq!(c.resolve("xna40").unwrap().last().unwrap().id, "xna40");
         let order = c.resolve("dotnet48").unwrap();
         assert_eq!(order.last().unwrap().id, "dotnet48");
+        // 4.0 comes first: it supplies the native mscoree.dll 4.8 needs.
+        let ids: Vec<_> = order.iter().map(|r| r.id.as_str()).collect();
+        let pos = |id: &str| ids.iter().position(|i| *i == id).unwrap();
+        assert!(pos("dotnet40") < pos("dotnet48"), "{ids:?}");
         assert!(!c.search("text editor").is_empty() || !c.search("notepad").is_empty());
     }
 
@@ -624,7 +629,7 @@ mod tests {
             }
             assert!(r.verify.is_some_and(|v| v.files.len() == 1), "{}", r.id);
         }
-        for id in ["dotnet48", "xna40", "directx9"] {
+        for id in ["dotnet40", "dotnet48", "xna40", "directx9"] {
             assert!(c.get(id).unwrap().verify.is_some(), "{id}");
         }
         let recipe = c.get("dotnet48").unwrap();
