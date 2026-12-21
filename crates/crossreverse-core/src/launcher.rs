@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bottle::{
     Bottle, WineArch, BOTTLE_MARKER, FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES,
-    FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE,
+    FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE, SECTION_DLL,
 };
 use crate::compat::{CompatRule, RuleSet};
 use crate::diagnose::{Diagnosis, Ended};
@@ -414,10 +414,15 @@ impl<'a> Launcher<'a> {
                 }
             });
         env.insert("WINEDEBUG".into(), debug);
+        let mut bottle_overrides = bottle.dll_overrides();
+        if bottle.template_revision() < 4 {
+            // Takes effect now; the BuiltinXInput step saves it.
+            crate::template::builtin_xinput(&mut bottle_overrides);
+        }
         let overrides = merge_dll_overrides(&[
             plan.overrides.clone(),
             extra_overrides,
-            bottle.dll_overrides(),
+            bottle_overrides,
             parse_dll_overrides(&bottle_val("WINEDLLOVERRIDES").unwrap_or_default()),
             parse_dll_overrides(
                 rule.as_ref()
@@ -599,6 +604,17 @@ impl<'a> Launcher<'a> {
                     }
                 }
                 UpgradeStep::ResyncLaunchers => resync = true,
+                UpgradeStep::BuiltinXInput => {
+                    let mut o = p.bottle.dll_overrides();
+                    if crate::template::builtin_xinput(&mut o) {
+                        for (dll, mode) in o
+                            .iter()
+                            .filter(|(d, _)| d.eq_ignore_ascii_case("xinput1_3"))
+                        {
+                            p.bottle.config.set(SECTION_DLL, dll, mode);
+                        }
+                    }
+                }
             }
         }
         p.bottle
@@ -608,6 +624,42 @@ impl<'a> Launcher<'a> {
             log_hook_problems(&p.bottle, notes);
         }
         Ok(resync)
+    }
+
+    /// Runs a short query inside the bottle and returns its exit code and
+    /// standard output. No setup or upgrade runs first and the bottle lock is
+    /// not taken, so it is safe while programs are running. Gives up (and
+    /// kills the command) after `limit`.
+    pub fn capture(
+        &self,
+        bottle: &str,
+        mode: RunMode,
+        limit: Duration,
+    ) -> Result<(Option<i32>, String)> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let p = self.prepare(Some(bottle), mode, &opts)?;
+        let mut c = command(&p);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().at(&p.argv[0])?;
+        // Read on a thread so a chatty command cannot fill the pipe and stall.
+        let mut out = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(o) = out.as_mut() {
+                let mut b = Vec::new();
+                let _ = std::io::Read::read_to_end(o, &mut b);
+                s = String::from_utf8_lossy(&b).into_owned();
+            }
+            s
+        });
+        let status = wait_limited(&mut child, limit, &p.argv[0])?;
+        let text = reader.join().unwrap_or_default();
+        Ok((status.and_then(|s| s.code()), text))
     }
 
     /// Runs a prepared launch and waits for it. Callers that can tell the
@@ -1682,6 +1734,48 @@ echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe
     }
 
     #[test]
+    fn old_directx_recipe_xinput_switches_to_builtin() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(&e, "exit 0");
+        let mut b = e.store.open(Some("b")).unwrap();
+        b.set_bottle_value("TemplateRevision", "3");
+        b.config.set(SECTION_DLL, "xinput1_3", "native,builtin");
+        b.config.set(SECTION_DLL, "d3dx9_43", "native,builtin");
+        b.save().unwrap();
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = RunMode::Exe {
+            program: "game.exe".into(),
+            args: vec![],
+        };
+        let p = l
+            .prepare(Some("b"), run.clone(), &LaunchOptions::default())
+            .unwrap();
+        let ov = parse_dll_overrides(&p.env["WINEDLLOVERRIDES"]);
+        assert!(
+            ov.contains(&("xinput1_3".into(), "builtin".into())),
+            "{ov:?}"
+        );
+        assert!(
+            ov.contains(&("d3dx9_43".into(), "native,builtin".into())),
+            "{ov:?}"
+        );
+        assert_eq!(p.template_steps, vec![UpgradeStep::BuiltinXInput]);
+        l.execute_reported(p).unwrap();
+
+        // Saved: a later deliberate native choice is respected.
+        let mut b = e.store.open(Some("b")).unwrap();
+        assert_eq!(b.config.get(SECTION_DLL, "xinput1_3"), Some("builtin"));
+        assert_eq!(b.template_revision(), TEMPLATE_REVISION);
+        b.config.set(SECTION_DLL, "xinput1_3", "native,builtin");
+        b.save().unwrap();
+        let p = l
+            .prepare(Some("b"), run, &LaunchOptions::default())
+            .unwrap();
+        assert!(parse_dll_overrides(&p.env["WINEDLLOVERRIDES"])
+            .contains(&("xinput1_3".into(), "native,builtin".into())));
+    }
+
+    #[test]
     fn unusable_backend_falls_back_with_warning() {
         let e = setup(&["d3d11.so"], &["lib/external/D3DMetal.framework"]);
         let mut b = e.store.open(Some("b")).unwrap();
@@ -1873,7 +1967,7 @@ echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe
         assert_eq!(p.env["MTL_HUD_ENABLED"], "1");
         assert_eq!(p.retina_update, Some(true));
         // Bottle predates template revisions: all steps pending.
-        assert_eq!(p.template_steps.len(), 4);
+        assert_eq!(p.template_steps.len(), 5);
         assert_eq!(p.backend, GraphicsBackend::D3DMetal);
         // DLSS either applies or explains why not.
         assert!(

@@ -32,11 +32,58 @@ impl App {
             .or_else(|| self.bottles.first().map(|b| b.name.clone()))
     }
 
+    /// Sends `miniaturize:` or `zoom:` to the window being used.
+    ///
+    /// egui's `Minimized` and `Maximized` commands are not used on macOS:
+    /// eframe records the state when it sends the command and never reads it
+    /// back there (reading it at run time can deadlock). A window minimised by
+    /// the command and restored from the Dock was therefore still "minimised"
+    /// to egui, which then skipped every frame and left the window frozen. The
+    /// zoom key also read that stale state and could not zoom back out. Asking
+    /// AppKit leaves egui's state alone, and `zoom:` toggles by itself.
+    #[cfg(target_os = "macos")]
+    fn native_window_action(zoom: bool) -> bool {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        // SAFETY: plain AppKit messages, sent from the main (UI) thread to the
+        // application's own key window, which is checked for nil first.
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if app.is_null() {
+                return false;
+            }
+            let win: *mut AnyObject = msg_send![app, keyWindow];
+            if win.is_null() {
+                return false;
+            }
+            let none: *const AnyObject = std::ptr::null();
+            if zoom {
+                let _: () = msg_send![win, zoom: none];
+            } else {
+                let _: () = msg_send![win, miniaturize: none];
+            }
+            true
+        }
+    }
+
     /// Zooms the window between its size and the screen, as the green
     /// button does.
     fn toggle_zoom(ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if Self::native_window_action(true) {
+            return;
+        }
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    /// Minimises the window to the Dock.
+    fn minimize(ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if Self::native_window_action(false) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
     /// The window's own close, minimise and zoom keys, at the bar's left
@@ -138,7 +185,7 @@ impl App {
                 let ctx = ui.ctx();
                 match key {
                     Key::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Key::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    Key::Minimize => Self::minimize(ctx),
                     Key::Zoom => Self::toggle_zoom(ctx),
                 }
             }

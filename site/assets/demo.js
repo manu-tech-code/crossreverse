@@ -13,7 +13,7 @@
   function side(opts) {
     opts = opts || {};
     return '<div class="m-side">' +
-      '<div class="m-brand"><img src="/img/icon.webp" alt=""><div><b>CrossReverse</b><small>Version 0.1.2</small></div></div>' +
+      '<div class="m-brand"><img src="/img/icon.webp" alt=""><div><b>CrossReverse</b><small>Version 0.1.3</small></div></div>' +
       '<div class="m-nav"><a data-t="lib" class="on">Library</a><a data-t="inst">Install Software</a><a>Runtimes</a><a>Settings</a></div>' +
       '<div class="m-h"><span>BOTTLES</span><i data-t="plus">+</i></div>' +
       '<div class="m-list" data-t="blist">' + (opts.bottles || '') + '</div>' +

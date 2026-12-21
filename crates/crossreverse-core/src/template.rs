@@ -14,7 +14,7 @@ use crate::bottle::WineArch;
 use crate::error::{Error, Result};
 
 /// Bumped whenever a new [`UpgradeStep`] is added.
-pub const TEMPLATE_REVISION: u32 = 3;
+pub const TEMPLATE_REVISION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Template {
@@ -78,6 +78,28 @@ pub enum UpgradeStep {
     /// hashes against the component manifest) and rebuild launchers.
     RefreshBackendLinks,
     ResyncLaunchers,
+    /// Revision 4: the DirectX 9 recipe used to pin `xinput1_3` to
+    /// Microsoft's DLL, which cannot see controllers under Wine; switch it
+    /// back to Wine's built-in (see [`builtin_xinput`]).
+    BuiltinXInput,
+}
+
+/// The override the DirectX 9 recipe wrote for `xinput1_3` before revision 4.
+pub const OLD_RECIPE_XINPUT: &str = "native,builtin";
+
+/// Rewrites the old DirectX 9 recipe's `xinput1_3=native,builtin` to
+/// `builtin`. Microsoft's xinput1_3 looks for the Windows XUSB driver, which
+/// Wine does not have, so games that import it never see a controller.
+/// Returns whether anything changed.
+pub fn builtin_xinput(overrides: &mut [(String, String)]) -> bool {
+    let mut changed = false;
+    for (dll, mode) in overrides.iter_mut() {
+        if dll.eq_ignore_ascii_case("xinput1_3") && mode.as_str() == OLD_RECIPE_XINPUT {
+            *mode = "builtin".into();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Steps needed to bring a bottle from `from` to [`TEMPLATE_REVISION`].
@@ -90,6 +112,9 @@ pub fn upgrade_steps(from: u32) -> Vec<UpgradeStep> {
     if from < 3 {
         v.push(UpgradeStep::RefreshBackendLinks);
         v.push(UpgradeStep::ResyncLaunchers);
+    }
+    if from < 4 {
+        v.push(UpgradeStep::BuiltinXInput);
     }
     v
 }
@@ -110,7 +135,22 @@ mod tests {
     #[test]
     fn upgrade_steps_by_revision() {
         assert_eq!(upgrade_steps(TEMPLATE_REVISION), vec![]);
-        assert_eq!(upgrade_steps(2).len(), 2);
-        assert_eq!(upgrade_steps(0).len(), 4);
+        assert_eq!(upgrade_steps(3), vec![UpgradeStep::BuiltinXInput]);
+        assert_eq!(upgrade_steps(2).len(), 3);
+        assert_eq!(upgrade_steps(0).len(), 5);
+    }
+
+    #[test]
+    fn old_recipe_xinput_goes_builtin() {
+        let mut o = vec![
+            ("xinput1_3".to_string(), OLD_RECIPE_XINPUT.to_string()),
+            ("d3dx9_43".to_string(), "native,builtin".to_string()),
+        ];
+        assert!(builtin_xinput(&mut o));
+        assert_eq!(o[0].1, "builtin");
+        assert_eq!(o[1].1, "native,builtin");
+        // A deliberate choice in another form is left alone.
+        let mut o = vec![("xinput1_3".to_string(), "n".to_string())];
+        assert!(!builtin_xinput(&mut o));
     }
 }
