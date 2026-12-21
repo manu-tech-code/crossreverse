@@ -277,6 +277,13 @@ struct UpdateUi {
     quit: bool,
 }
 
+/// What the Quit menu shows for one bottle.
+struct RunningList {
+    bottle: String,
+    /// `Err` when the bottle could not be asked.
+    programs: Result<Vec<maintenance::RunningProgram>, String>,
+}
+
 struct App {
     ctx: Ctx,
     upd: Arc<Mutex<UpdateUi>>,
@@ -293,6 +300,12 @@ struct App {
     /// files, so it is done once on a background thread, not on every frame.
     runtimes_snap: Option<Arc<RuntimesSnapshot>>,
     runtimes_job: Option<std::sync::mpsc::Receiver<RuntimesSnapshot>>,
+    /// Programs running in a bottle, for the Quit menu. Asking means starting
+    /// a Wine process, so it is done on a background thread, only while the
+    /// menu is open.
+    running: Option<RunningList>,
+    running_job: Option<std::sync::mpsc::Receiver<RunningList>>,
+    running_asked: Option<std::time::Instant>,
     tasks: Tasks,
     /// The Library page shows every bottle; this shows one bottle (`selected`) instead.
     bottle_open: bool,
@@ -391,6 +404,9 @@ impl App {
             icons: HashMap::new(),
             runtimes_snap: None,
             runtimes_job: None,
+            running: None,
+            running_job: None,
+            running_asked: None,
             tasks: Tasks::new(cc.egui_ctx.clone()),
             bottle_open: false,
             new_bottle: None,
@@ -675,6 +691,67 @@ impl App {
         });
         self.icons.insert(png.to_path_buf(), tex.clone());
         tex
+    }
+
+    /// Starts asking `bottle` which programs are running, unless that was
+    /// done a moment ago or is under way.
+    fn refresh_running(&mut self, bottle: &str, egui_ctx: &egui::Context) {
+        if let Some(rx) = &self.running_job {
+            if let Ok(list) = rx.try_recv() {
+                self.running = Some(list);
+                self.running_job = None;
+            }
+        }
+        let fresh = self
+            .running_asked
+            .is_some_and(|t| t.elapsed().as_secs() < 3)
+            && self.running.as_ref().is_some_and(|r| r.bottle == bottle);
+        if fresh || self.running_job.is_some() {
+            return;
+        }
+        self.running_asked = Some(std::time::Instant::now());
+        let c = self.ctx.clone();
+        let name = bottle.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let egui_ctx = egui_ctx.clone();
+        std::thread::spawn(move || {
+            let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
+            let programs =
+                maintenance::running_programs(&launcher, &name).map_err(|e| e.to_string());
+            let _ = tx.send(RunningList {
+                bottle: name,
+                programs,
+            });
+            egui_ctx.request_repaint();
+        });
+        self.running_job = Some(rx);
+    }
+
+    /// Quits the given programs of a bottle in the background, saying which
+    /// one it is working on.
+    fn quit_programs(&mut self, bottle: &str, programs: Vec<maintenance::RunningProgram>) {
+        let n = bottle.to_string();
+        let title = match programs.as_slice() {
+            [one] => format!("Quit {} ({n})", one.name),
+            many => format!("Quit {} programs ({n})", many.len()),
+        };
+        self.running_asked = None;
+        self.spawn(title, move |c, log| {
+            let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
+            let r = maintenance::quit_selected(
+                &launcher,
+                &n,
+                &programs,
+                std::time::Duration::from_secs(8),
+                &mut |m| log.line(m),
+            )
+            .map_err(|e| e.to_string())?;
+            if r.stuck.is_empty() {
+                Ok(r.summary())
+            } else {
+                Err(r.summary())
+            }
+        });
     }
 
     /// The Runtimes page's data, or `None` while it is still being gathered
@@ -978,21 +1055,58 @@ impl App {
                 self.open_in_terminal(&b.name);
             }
             pill_menu(ui, tr("Quit Programs"), |ui| {
-                if ui
-                    .button(format!("{}  {}", icon::STOP_CIRCLE, tr("Quit Programs")))
-                    .on_hover_text("Ask Windows programs to close")
-                    .clicked()
-                {
-                    self.launch(
-                        &b.name,
-                        RunMode::Exe {
-                            program: "wineboot".into(),
-                            args: vec!["--end-session".into()],
-                        },
-                        false,
-                        format!("Quit {}", b.name),
-                    );
+                self.refresh_running(&b.name, ui.ctx());
+                // Keep the list current while the menu is open.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+                let list = self
+                    .running
+                    .as_ref()
+                    .filter(|r| r.bottle == b.name)
+                    .map(|r| r.programs.clone());
+                match list {
+                    None => {
+                        ui.label(RichText::new("Looking for programs…").color(p.text_muted));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(
+                            RichText::new(format!("Could not list programs: {e}")).color(p.danger),
+                        );
+                    }
+                    Some(Ok(programs)) if programs.is_empty() => {
+                        ui.label(RichText::new("No programs running").color(p.text_muted));
+                    }
+                    Some(Ok(programs)) => {
+                        ui.label(RichText::new("Running in this bottle").color(p.text_muted));
+                        for prog in &programs {
+                            if ui
+                                .button(format!("{}  Quit {}", icon::STOP_CIRCLE, prog.name))
+                                .on_hover_text(format!(
+                                    "Ask {} to close; it is ended if it does not",
+                                    prog.name
+                                ))
+                                .clicked()
+                            {
+                                self.quit_programs(&b.name, vec![prog.clone()]);
+                                ui.close();
+                            }
+                        }
+                        if programs.len() > 1
+                            && ui
+                                .button(format!(
+                                    "{}  {} ({})",
+                                    icon::STOP_CIRCLE,
+                                    tr("Quit All"),
+                                    programs.len()
+                                ))
+                                .clicked()
+                        {
+                            self.quit_programs(&b.name, programs.clone());
+                            ui.close();
+                        }
+                    }
                 }
+                ui.separator();
                 if ui
                     .button(format!("{}  {}", icon::ARROWS_CLOCKWISE, tr("Reboot")))
                     .on_hover_text("Restart like Windows does (runs pending setup steps)")
@@ -1016,14 +1130,24 @@ impl App {
                     .on_hover_text("Kill everything in this bottle at once")
                     .clicked()
                 {
-                    self.launch(
-                        &b.name,
-                        RunMode::Wineserver {
-                            args: vec!["-k9".into()],
-                        },
-                        false,
-                        format!("Force quit {}", b.name),
-                    );
+                    let n = b.name.clone();
+                    self.running_asked = None;
+                    self.spawn(format!("Force quit {n}"), move |c, log| {
+                        let launcher = Launcher::new(&c.settings, &c.store, &c.runtimes);
+                        let v = maintenance::force_quit_named(&launcher, &n, &mut |m| log.line(m))
+                            .map_err(|e| e.to_string())?;
+                        Ok(if v.is_empty() {
+                            "nothing was running".to_string()
+                        } else {
+                            format!(
+                                "ended {}",
+                                v.iter()
+                                    .map(|p| p.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        })
+                    });
                 }
             });
             if theme::button_h(ui, Kind::Secondary, None, tr("Duplicate…"), 44.0).clicked() {

@@ -93,6 +93,290 @@ pub fn force_quit(l: &Launcher, bottle: &str) -> Result<()> {
     Ok(())
 }
 
+/// Force quit that names what it kills: lists the programs, then
+/// `wineserver -k9`. Returns the programs that were running.
+pub fn force_quit_named(
+    l: &Launcher,
+    bottle: &str,
+    say: &mut dyn FnMut(&str),
+) -> Result<Vec<RunningProgram>> {
+    let programs = running_programs(l, bottle)?;
+    if programs.is_empty() {
+        say("No programs open");
+    } else {
+        say(&format!(
+            "Force quitting {}",
+            programs
+                .iter()
+                .map(RunningProgram::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    force_quit(l, bottle)?;
+    Ok(programs)
+}
+
+/// A Windows program running in a bottle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProgram {
+    /// The executable's file name, e.g. `sekiro.exe`.
+    pub name: String,
+    /// The Windows process id (as `tasklist` shows it, not the macOS pid).
+    pub pid: u32,
+}
+
+impl RunningProgram {
+    /// `sekiro.exe` -> `sekiro.exe (pid 300)`.
+    pub fn label(&self) -> String {
+        format!("{} (pid {})", self.name, self.pid)
+    }
+}
+
+/// Programs Wine starts for itself. They are not what a person means by
+/// "the programs in this bottle", and `explorer`/`start` are only there to
+/// run the real program.
+const WINE_BACKGROUND: &[&str] = &[
+    "services.exe",
+    "svchost.exe",
+    "winedevice.exe",
+    "plugplay.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "start.exe",
+    "tasklist.exe",
+    "taskkill.exe",
+    "conhost.exe",
+    "wineboot.exe",
+    "winemenubuilder.exe",
+    "mscorsvw.exe",
+    "ngen.exe",
+    "ctfmon.exe",
+    "dwm.exe",
+    "winedbg.exe",
+];
+
+/// Parses `tasklist /fo csv /nh` output (`name,pid`, quoted or not) into the
+/// programs a person started, in the order Wine lists them.
+pub fn parse_tasklist(out: &str) -> Vec<RunningProgram> {
+    let mut v: Vec<RunningProgram> = Vec::new();
+    for line in out.lines() {
+        let line = line.trim().trim_end_matches('\r');
+        let Some((name, rest)) = line.split_once(',') else {
+            continue;
+        };
+        let name = name.trim().trim_matches('"').trim();
+        let pid = rest
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if name.is_empty() || WINE_BACKGROUND.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        v.push(RunningProgram {
+            name: name.to_string(),
+            pid,
+        });
+    }
+    v
+}
+
+const QUERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the bottle has a wineserver up. Asking `tasklist` of an idle
+/// bottle would start Wine just to say "nothing", so check first (signal 0
+/// only tests for the server).
+pub fn is_running(l: &Launcher, bottle: &str) -> Result<bool> {
+    let (code, _) = l.capture(
+        bottle,
+        RunMode::Wineserver {
+            args: vec!["-k0".into()],
+        },
+        QUERY_LIMIT,
+    )?;
+    Ok(code == Some(0))
+}
+
+/// The programs running in the bottle right now (empty when it is idle).
+pub fn running_programs(l: &Launcher, bottle: &str) -> Result<Vec<RunningProgram>> {
+    if !is_running(l, bottle)? {
+        return Ok(Vec::new());
+    }
+    let (_, out) = l.capture(
+        bottle,
+        RunMode::Exe {
+            program: "tasklist".into(),
+            args: vec!["/fo".into(), "csv".into(), "/nh".into()],
+        },
+        QUERY_LIMIT,
+    )?;
+    Ok(parse_tasklist(&out))
+}
+
+/// What [`quit_programs`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuitReport {
+    /// Programs that closed when asked.
+    pub closed: Vec<String>,
+    /// Programs that ignored the request and were ended.
+    pub forced: Vec<String>,
+    /// Programs that were still there at the end.
+    pub stuck: Vec<String>,
+}
+
+impl QuitReport {
+    pub fn is_empty(&self) -> bool {
+        self.closed.is_empty() && self.forced.is_empty() && self.stuck.is_empty()
+    }
+
+    /// One line naming every program, for a status message.
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "nothing was running".into();
+        }
+        let mut parts = Vec::new();
+        if !self.closed.is_empty() {
+            parts.push(format!("closed {}", self.closed.join(", ")));
+        }
+        if !self.forced.is_empty() {
+            parts.push(format!("ended {}", self.forced.join(", ")));
+        }
+        if !self.stuck.is_empty() {
+            parts.push(format!("could not stop {}", self.stuck.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
+fn taskkill(l: &Launcher, bottle: &str, pid: u32, force: bool) -> bool {
+    let mut args = Vec::new();
+    if force {
+        args.push("/f".to_string());
+    }
+    args.push("/pid".into());
+    args.push(pid.to_string());
+    matches!(
+        l.capture(
+            bottle,
+            RunMode::Exe {
+                program: "taskkill".into(),
+                args,
+            },
+            QUERY_LIMIT,
+        ),
+        Ok((Some(0), _))
+    )
+}
+
+/// Waits until none of `pids` is running any more, for at most `limit`.
+/// Returns the programs that are still there.
+fn wait_gone(
+    l: &Launcher,
+    bottle: &str,
+    pids: &[u32],
+    limit: std::time::Duration,
+) -> Vec<RunningProgram> {
+    let began = std::time::Instant::now();
+    loop {
+        let left: Vec<RunningProgram> = running_programs(l, bottle)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| pids.contains(&p.pid))
+            .collect();
+        if left.is_empty() || began.elapsed() >= limit {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+}
+
+/// Quits every program in the bottle; see [`quit_selected`].
+pub fn quit_programs(
+    l: &Launcher,
+    bottle: &str,
+    grace: std::time::Duration,
+    say: &mut dyn FnMut(&str),
+) -> Result<QuitReport> {
+    let programs = running_programs(l, bottle)?;
+    if programs.is_empty() && is_running(l, bottle)? {
+        say("No programs open; stopping Wine's background services");
+        wineserver_stop(l, bottle);
+    }
+    quit_selected(l, bottle, &programs, grace, say)
+}
+
+/// Quits the given programs one by one, by name. Each is asked to close the
+/// way the window's close button would; one that has not gone after `grace`
+/// is ended. `say` is told what is happening, so the person sees which
+/// program is being quit. When no program is left in the bottle, its
+/// wineserver is shut down too, which stops Wine's own background services.
+pub fn quit_selected(
+    l: &Launcher,
+    bottle: &str,
+    programs: &[RunningProgram],
+    grace: std::time::Duration,
+    say: &mut dyn FnMut(&str),
+) -> Result<QuitReport> {
+    let mut report = QuitReport::default();
+    if programs.is_empty() {
+        return Ok(report);
+    }
+    for p in programs {
+        say(&format!("Asking {} to close…", p.label()));
+        taskkill(l, bottle, p.pid, false);
+    }
+    let pids: Vec<u32> = programs.iter().map(|p| p.pid).collect();
+    let left = wait_gone(l, bottle, &pids, grace);
+    for p in programs {
+        if !left.iter().any(|x| x.pid == p.pid) {
+            say(&format!("✓ {} closed", p.name));
+            report.closed.push(p.name.clone());
+        }
+    }
+    for p in &left {
+        say(&format!("{} did not close; ending it…", p.label()));
+        taskkill(l, bottle, p.pid, true);
+    }
+    if !left.is_empty() {
+        let pids: Vec<u32> = left.iter().map(|p| p.pid).collect();
+        let still = wait_gone(l, bottle, &pids, std::time::Duration::from_secs(5));
+        for p in &left {
+            if still.iter().any(|x| x.pid == p.pid) {
+                say(&format!("✗ {} is still running", p.name));
+                report.stuck.push(p.name.clone());
+            } else {
+                say(&format!("✓ {} ended", p.name));
+                report.forced.push(p.name.clone());
+            }
+        }
+    }
+    // Only stop Wine itself when nothing else is open in the bottle.
+    if running_programs(l, bottle)
+        .map(|v| v.is_empty())
+        .unwrap_or(false)
+    {
+        wineserver_stop(l, bottle);
+    }
+    Ok(report)
+}
+
+/// Stops the bottle's wineserver (`wineserver -k`), which ends whatever is
+/// left and flushes the registry.
+fn wineserver_stop(l: &Launcher, bottle: &str) {
+    let _ = l.capture(
+        bottle,
+        RunMode::Wineserver {
+            args: vec!["-k".into()],
+        },
+        QUERY_LIMIT,
+    );
+}
+
 /// A random RFC 4122 version-4 UUID.
 pub fn new_uuid() -> String {
     let mut b = [0u8; 16];
@@ -494,6 +778,54 @@ pub fn package(store: &BottleStore, name: &str, out: &Path, version: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasklist_lists_only_the_programs_a_person_started() {
+        let out = "services.exe,56\nmscorsvw.exe,68\nexplorer.exe,76\nwinedevice.exe,124\nsekiro.exe,300\nstart.exe,560\nNotepad++.exe,620\ntasklist.exe,568\n";
+        let v = parse_tasklist(out);
+        assert_eq!(
+            v,
+            vec![
+                RunningProgram {
+                    name: "sekiro.exe".into(),
+                    pid: 300
+                },
+                RunningProgram {
+                    name: "Notepad++.exe".into(),
+                    pid: 620
+                },
+            ]
+        );
+        assert_eq!(v[0].label(), "sekiro.exe (pid 300)");
+    }
+
+    #[test]
+    fn tasklist_accepts_quoted_csv_and_noise() {
+        let out =
+            "\"Game.exe\",\"412\",\"Console\",\"1\"\r\n\r\nnot a row\n\"SVCHOST.EXE\",\"8\"\n";
+        assert_eq!(
+            parse_tasklist(out),
+            vec![RunningProgram {
+                name: "Game.exe".into(),
+                pid: 412
+            }]
+        );
+        assert!(parse_tasklist("").is_empty());
+    }
+
+    #[test]
+    fn quit_report_names_every_program() {
+        assert_eq!(QuitReport::default().summary(), "nothing was running");
+        let r = QuitReport {
+            closed: vec!["a.exe".into()],
+            forced: vec!["b.exe".into(), "c.exe".into()],
+            stuck: vec!["d.exe".into()],
+        };
+        assert_eq!(
+            r.summary(),
+            "closed a.exe; ended b.exe, c.exe; could not stop d.exe"
+        );
+    }
     use crate::bottle::BOTTLE_MARKER;
 
     #[test]
