@@ -22,7 +22,7 @@
 //! sha256 = "…"                       # strongly recommended
 //! kind = "exe"                       # exe | msi | zip
 //! args = ["/S"]
-//! ok_exit_codes = [0, 3010]
+//! ok_exit_codes = [0, 3010]          # compared by low 8 bits under Wine
 //! [[registry]]
 //! when = "post"                      # pre | post
 //! content = '''
@@ -43,6 +43,7 @@
 //! key_pattern = "Example*"
 //! display_pattern = "Example App*"
 //! files = ['C:\Program Files\Example\example.exe']
+//! native_dlls = ['C:\windows\system32\d3dx9_43.dll'] # not Wine's own
 //! ```
 //!
 //! Also: `download_globs`/`cd_globs` (installer auto-detection),
@@ -154,11 +155,19 @@ pub struct VerifySpec {
     /// Windows paths (globs allowed in the file name) that must exist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// DLLs that must have come from the installer: present, and not the
+    /// builtin or placeholder DLL Wine puts in every bottle. Paths under
+    /// `windows\syswow64` are not checked in 32-bit bottles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_dlls: Vec<String>,
 }
 
 impl VerifySpec {
     pub fn is_empty(&self) -> bool {
-        self.key_pattern.is_none() && self.display_pattern.is_none() && self.files.is_empty()
+        self.key_pattern.is_none()
+            && self.display_pattern.is_none()
+            && self.files.is_empty()
+            && self.native_dlls.is_empty()
     }
 }
 
@@ -203,6 +212,12 @@ pub struct Recipe {
     pub winver: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// DLLs in `system32`/`syswow64` for which Wine's own copy is moved
+    /// aside while the installer runs. Microsoft's installers skip files
+    /// that look newer than theirs, as some of Wine's do. A copy the
+    /// installer does not replace is put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace_builtin: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dll_overrides: BTreeMap<String, String>,
     #[serde(default)]
@@ -408,6 +423,7 @@ const BUILTIN: &[(&str, &str)] = &[
         "vcrun2022-x86.toml",
         include_str!("../recipes/vcrun2022-x86.toml"),
     ),
+    ("dotnet40.toml", include_str!("../recipes/dotnet40.toml")),
     ("dotnet48.toml", include_str!("../recipes/dotnet48.toml")),
     ("steam.toml", include_str!("../recipes/steam.toml")),
     ("7zip.toml", include_str!("../recipes/7zip.toml")),
@@ -421,6 +437,15 @@ const BUILTIN: &[(&str, &str)] = &[
     ("vcrun2015.toml", include_str!("../recipes/vcrun2015.toml")),
     ("vcrun2019.toml", include_str!("../recipes/vcrun2019.toml")),
     ("xna40.toml", include_str!("../recipes/xna40.toml")),
+    (
+        "vcrun2008-x64.toml",
+        include_str!("../recipes/vcrun2008-x64.toml"),
+    ),
+    (
+        "vcrun2010-x64.toml",
+        include_str!("../recipes/vcrun2010-x64.toml"),
+    ),
+    ("openal.toml", include_str!("../recipes/openal.toml")),
     ("corefonts.toml", include_str!("../recipes/corefonts.toml")),
 ];
 
@@ -595,7 +620,33 @@ mod tests {
         assert_eq!(c.resolve("xna40").unwrap().last().unwrap().id, "xna40");
         let order = c.resolve("dotnet48").unwrap();
         assert_eq!(order.last().unwrap().id, "dotnet48");
+        // 4.0 comes first: it supplies the native mscoree.dll 4.8 needs.
+        let ids: Vec<_> = order.iter().map(|r| r.id.as_str()).collect();
+        let pos = |id: &str| ids.iter().position(|i| *i == id).unwrap();
+        assert!(pos("dotnet40") < pos("dotnet48"), "{ids:?}");
         assert!(!c.search("text editor").is_empty() || !c.search("notepad").is_empty());
+    }
+
+    /// The settings behind the fixes for real Wine failures; see each recipe.
+    #[test]
+    fn runtime_recipes_report_success_and_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Catalog::load(t.path());
+        for r in c.resolve("corefonts").unwrap() {
+            if r.id == "corefonts" {
+                continue;
+            }
+            assert!(r.verify.is_some_and(|v| v.files.len() == 1), "{}", r.id);
+        }
+        for id in ["dotnet40", "dotnet48", "xna40", "directx9"] {
+            assert!(c.get(id).unwrap().verify.is_some(), "{id}");
+        }
+        let recipe = c.get("dotnet48").unwrap();
+        // Wine's own mscoree.dll must not count as an installed runtime.
+        assert!(!recipe.verify.as_ref().unwrap().native_dlls.is_empty());
+        let dotnet = recipe.installer.as_ref().unwrap();
+        assert_eq!(dotnet.winver.as_deref(), Some("win7"));
+        assert_eq!(c.get("directx9").unwrap().run[0].ok_exit_codes, [0, -9]);
     }
 
     #[test]

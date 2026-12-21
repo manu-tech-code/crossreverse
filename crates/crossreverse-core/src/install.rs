@@ -22,7 +22,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -104,6 +104,9 @@ pub struct InstallReport {
 pub struct Installer<'a> {
     pub launcher: &'a Launcher<'a>,
     pub catalog: &'a Catalog,
+    /// Longest each Wine step may take; `None` for installs the user
+    /// watches and can finish by hand.
+    pub step_timeout: Option<Duration>,
 }
 
 /// `Z:\path\to\file` for a Unix path (Wine maps Z: to /).
@@ -125,7 +128,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn url_key(url: &str) -> String {
+pub(crate) fn url_key(url: &str) -> String {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     h.finalize()
@@ -135,16 +138,14 @@ fn url_key(url: &str) -> String {
         .collect()
 }
 
-/// Downloads `url` into `cache_dir/downloads/…` with curl (reusing a cached
-/// copy) and checks `sha256` when given. Returns the local file and the
-/// computed hash.
-pub fn fetch(
+/// Where a download of `url` is kept: the cache folder and the file name.
+/// Pinned downloads are keyed by their checksum, others by their URL.
+fn download_target(
     url: &str,
     sha256: Option<&str>,
     file_name: Option<&str>,
     cache_dir: &Path,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<(PathBuf, String)> {
+) -> (PathBuf, String) {
     let name = file_name.map(str::to_string).unwrap_or_else(|| {
         url.rsplit('/')
             .next()
@@ -164,6 +165,70 @@ pub fn fetch(
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| url_key(url)),
     );
+    (dir, name)
+}
+
+/// The cached copy of a download, if it has already been fetched.
+pub fn cached_path(
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    let (dir, name) = download_target(url, sha256, file_name, cache_dir);
+    let p = dir.join(name);
+    fs::metadata(&p)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0)?;
+    Some(p)
+}
+
+/// Copies `from` to `to`, as an APFS clone when the volume allows.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _ = fs::remove_file(to);
+    let cloned = Command::new("/bin/cp")
+        .arg("-c")
+        .arg(from)
+        .arg(to)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if cloned {
+        return Ok(());
+    }
+    fs::copy(from, to).map(|_| ())
+}
+
+/// Gets `url` into `cache_dir/downloads/…`: from the cache, or from a copy
+/// already on this Mac whose checksum matches (see [`crate::local`]), or
+/// downloaded with curl. Checks `sha256` when given. Returns the local file
+/// and the computed hash.
+pub fn fetch(
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String)> {
+    fetch_with(
+        &crate::local::LocalSearch::from_env(),
+        url,
+        sha256,
+        file_name,
+        cache_dir,
+        progress,
+    )
+}
+
+/// [`fetch`] with an explicit place to look for local copies.
+pub fn fetch_with(
+    local: &crate::local::LocalSearch,
+    url: &str,
+    sha256: Option<&str>,
+    file_name: Option<&str>,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(PathBuf, String)> {
+    let (dir, name) = download_target(url, sha256, file_name, cache_dir);
     fs::create_dir_all(&dir).at(&dir)?;
     let dest = dir.join(&name);
     if dest.is_file() {
@@ -173,6 +238,29 @@ pub fn fetch(
             return Ok((dest, got));
         }
         let _ = fs::remove_file(&dest);
+    }
+    // Only a pinned download can be matched against a file already here.
+    if let Some(want) = sha256 {
+        let url_name = url
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.split('?').next())
+            .unwrap_or("");
+        let mut names = vec![name.as_str()];
+        if !url_name.is_empty() && url_name != name {
+            names.push(url_name);
+        }
+        if let Some(found) = local.find(want, &names) {
+            let part = dir.join(format!("{name}.part"));
+            if copy_file(&found, &part).is_ok() && fs::rename(&part, &dest).is_ok() {
+                progress(Progress::Info(format!(
+                    "Using {} from this Mac (checksum verified); no download needed",
+                    found.display()
+                )));
+                return Ok((dest, want.to_ascii_lowercase()));
+            }
+            let _ = fs::remove_file(&part);
+        }
     }
     progress(Progress::Step(format!("Downloading {name}")));
     let part = dir.join(format!("{name}.part"));
@@ -221,6 +309,52 @@ pub fn fetch(
     Ok((dest, got))
 }
 
+/// Gets several installers at once (a few at a time), so a bottle with many
+/// packages waits for the slowest download instead of the sum of them. Each
+/// is fetched exactly as [`fetch`] would; a failure here is only noted, since
+/// the install step fetches again and reports a real error then.
+pub fn prefetch(
+    items: &[(String, Option<String>, Option<String>)],
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+) {
+    let local = crate::local::LocalSearch::from_env();
+    for chunk in items.chunks(4) {
+        let logs: Vec<Vec<Progress>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(url, sha, name)| {
+                    let local = &local;
+                    scope.spawn(move || {
+                        let mut log = Vec::new();
+                        let got = fetch_with(
+                            local,
+                            url,
+                            sha.as_deref(),
+                            name.as_deref(),
+                            cache_dir,
+                            &mut |p| log.push(p),
+                        );
+                        if let Err(e) = got {
+                            log.push(Progress::Warning(format!(
+                                "could not fetch {url} ahead of time ({e}); trying again when it is needed"
+                            )));
+                        }
+                        log
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for p in logs.into_iter().flatten() {
+            progress(p);
+        }
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -230,7 +364,44 @@ fn now() -> u64 {
 
 impl<'a> Installer<'a> {
     pub fn new(launcher: &'a Launcher<'a>, catalog: &'a Catalog) -> Self {
-        Installer { launcher, catalog }
+        Installer {
+            launcher,
+            catalog,
+            step_timeout: None,
+        }
+    }
+
+    /// Installs exactly `recipes` into `bottle`: no launchers and no
+    /// `install` hooks (used to build base bottles).
+    pub(crate) fn install_components(
+        &self,
+        bottle: &str,
+        recipes: &[Recipe],
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let mut report = InstallReport::default();
+        for r in recipes {
+            progress(Progress::Step(format!("Installing {}", r.name)));
+            self.install_one(bottle, r, None, &mut report, progress)?;
+        }
+        Ok(())
+    }
+
+    /// Gets the installers of `recipes` at the same time ahead of installing
+    /// them one after another.
+    pub(crate) fn prefetch(&self, recipes: &[Recipe], progress: &mut dyn FnMut(Progress)) {
+        let items: Vec<_> = recipes
+            .iter()
+            .filter_map(|r| r.installer.as_ref())
+            .filter_map(|i| Some((i.url.clone()?, i.sha256.clone(), i.file_name.clone())))
+            .collect();
+        if items.len() > 1 {
+            progress(Progress::Step(format!(
+                "Getting {} installers at once",
+                items.len()
+            )));
+        }
+        prefetch(&items, &self.launcher.settings.cache_dir(), progress);
     }
 
     pub fn install(
@@ -320,6 +491,14 @@ impl<'a> Installer<'a> {
             }
         }
 
+        // Get every installer at once; the steps below then find them cached.
+        let wanted: Vec<Recipe> = plan
+            .iter()
+            .filter(|r| !(r.id == main.id && req.installer_file.is_some()))
+            .cloned()
+            .collect();
+        self.prefetch(&wanted, progress);
+
         // 2. Bottle.
         let bottle_name = match &req.target {
             Target::Existing(n) => self.launcher.store.open(Some(n))?.name,
@@ -336,9 +515,22 @@ impl<'a> Installer<'a> {
                     "Creating bottle '{name}' ({})",
                     tpl.description
                 )));
-                self.launcher
-                    .create_bottle(name, tpl, req.runtime.as_deref(), Some(&main.name), None)?
-                    .name
+                let new = crate::base::NewBottle {
+                    name,
+                    template: tpl,
+                    runtime: req.runtime.as_deref(),
+                    description: Some(&main.name),
+                };
+                // Only once the user has accepted Microsoft's terms.
+                let deps = if crate::base::terms_accepted(self.launcher.settings) {
+                    crate::base::Dependencies::visual_cpp()
+                } else {
+                    crate::base::Dependencies::none()
+                };
+                let created =
+                    crate::base::create_bottle(self.launcher, self.catalog, &new, deps, progress)?;
+                report.warnings.extend(created.warnings);
+                created.bottle.name
             }
         };
         report.bottle = bottle_name.clone();
@@ -354,6 +546,11 @@ impl<'a> Installer<'a> {
                     .installed_recipes()
                     .iter()
                     .any(|r| r.eq_ignore_ascii_case(&recipe.id))
+                // Recorded, but its files are gone or never arrived.
+                && recipe
+                    .verify
+                    .as_ref()
+                    .is_none_or(|v| detect::verify(&bottle, v).ok)
             {
                 progress(Progress::Info(format!(
                     "{} is already installed",
@@ -413,7 +610,8 @@ impl<'a> Installer<'a> {
         Ok(report)
     }
 
-    fn run(&self, bottle: &str, mode: RunMode, opts: LaunchOptions) -> Result<i32> {
+    fn run(&self, bottle: &str, mode: RunMode, mut opts: LaunchOptions) -> Result<i32> {
+        opts.timeout = self.step_timeout;
         let p = self.launcher.prepare(Some(bottle), mode, &opts)?;
         let status = self.launcher.execute(p)?;
         Ok(status.code().unwrap_or(-1))
@@ -474,7 +672,116 @@ impl<'a> Installer<'a> {
         }
     }
 
+    /// Installs one recipe. If it fails, the bottle gets its previous DLL
+    /// overrides and environment back: a `mscoree=n` left behind without
+    /// .NET would leave the bottle with no .NET at all.
     fn install_one(
+        &self,
+        bottle_name: &str,
+        r: &Recipe,
+        local: Option<&Path>,
+        report: &mut InstallReport,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let before = self.launcher.store.open(Some(bottle_name))?;
+        let previous: Vec<(&str, &String, Option<String>)> = r
+            .dll_overrides
+            .keys()
+            .map(|k| (SECTION_DLL, k))
+            .chain(r.env.keys().map(|k| (SECTION_ENV, k)))
+            .map(|(s, k)| (s, k, before.config.get(s, k).map(str::to_string)))
+            .collect();
+        let result = self.apply_recipe(bottle_name, r, local, report, progress);
+        if result.is_err() && !previous.is_empty() {
+            let _lock = crate::lock::BottleLock::acquire(&before.path)?;
+            let mut b = self.launcher.store.open(Some(bottle_name))?;
+            for (section, key, value) in &previous {
+                match value {
+                    Some(v) => b.config.set(section, key, v),
+                    None => {
+                        b.config.remove(section, key);
+                    }
+                }
+            }
+            b.save()?;
+        }
+        result
+    }
+
+    /// Runs the recipe's installer; returns whether it asked for a restart.
+    fn run_installer(
+        &self,
+        bottle_name: &str,
+        r: &Recipe,
+        spec: &InstallerSpec,
+        file: &Path,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<bool> {
+        let mut reboot_requested = false;
+        let opts = LaunchOptions {
+            extra_env: spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            dll_overrides: spec.dll_overrides.clone(),
+            ..Default::default()
+        };
+        match spec.kind {
+            InstallerKind::Zip => {
+                let dest = desktop::windows_to_unix(
+                    &self.launcher.store.open(Some(bottle_name))?.path,
+                    spec.extract_to.as_deref().expect("validated"),
+                )
+                .ok_or_else(|| Error::Unsupported("extract_to is not on a mapped drive".into()))?;
+                fs::create_dir_all(&dest).at(&dest)?;
+                progress(Progress::Info(format!("Extracting to {}", dest.display())));
+                let out = Command::new("/usr/bin/ditto")
+                    .args(["-x", "-k"])
+                    .arg(file)
+                    .arg(&dest)
+                    .output()
+                    .at("/usr/bin/ditto")?;
+                if !out.status.success() {
+                    return Err(Error::CommandFailed {
+                        command: "ditto -x -k".into(),
+                        status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    });
+                }
+            }
+            kind => {
+                let mode = if kind == InstallerKind::Msi {
+                    let mut args = vec!["/i".to_string(), z_path(file)];
+                    args.extend(spec.args.iter().cloned());
+                    RunMode::Exe {
+                        program: "msiexec".into(),
+                        args,
+                    }
+                } else {
+                    RunMode::Exe {
+                        program: file.to_string_lossy().into_owned(),
+                        args: spec.args.clone(),
+                    }
+                };
+                progress(Progress::Info(format!(
+                    "Running {}",
+                    file.file_name().unwrap_or_default().to_string_lossy()
+                )));
+                let code = self.run(bottle_name, mode, opts)?;
+                if !exit_ok(code, &spec.ok_exit_codes) {
+                    return Err(Error::CommandFailed {
+                        command: format!("{} installer", r.name),
+                        status: exit_status(code),
+                    });
+                }
+                reboot_requested = exit_ok(code, &[3010, 1641]);
+            }
+        }
+        self.wait(bottle_name)?;
+        Ok(reboot_requested)
+    }
+
+    fn apply_recipe(
         &self,
         bottle_name: &str,
         r: &Recipe,
@@ -573,75 +880,21 @@ impl<'a> Installer<'a> {
                 )));
                 self.set_winver(bottle_name, w)?;
             }
-            let opts = LaunchOptions {
-                extra_env: spec
-                    .env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                dll_overrides: spec.dll_overrides.clone(),
-                ..Default::default()
-            };
-            match spec.kind {
-                InstallerKind::Zip => {
-                    let dest = desktop::windows_to_unix(
-                        &bottle.path,
-                        spec.extract_to.as_deref().expect("validated"),
-                    )
-                    .ok_or_else(|| {
-                        Error::Unsupported("extract_to is not on a mapped drive".into())
-                    })?;
-                    fs::create_dir_all(&dest).at(&dest)?;
-                    progress(Progress::Info(format!("Extracting to {}", dest.display())));
-                    let out = Command::new("/usr/bin/ditto")
-                        .args(["-x", "-k"])
-                        .arg(&file)
-                        .arg(&dest)
-                        .output()
-                        .at("/usr/bin/ditto")?;
-                    if !out.status.success() {
-                        return Err(Error::CommandFailed {
-                            command: "ditto -x -k".into(),
-                            status: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                        });
-                    }
-                }
-                kind => {
-                    let mode = if kind == InstallerKind::Msi {
-                        let mut args = vec!["/i".to_string(), z_path(&file)];
-                        args.extend(spec.args.iter().cloned());
-                        RunMode::Exe {
-                            program: "msiexec".into(),
-                            args,
-                        }
-                    } else {
-                        RunMode::Exe {
-                            program: file.to_string_lossy().into_owned(),
-                            args: spec.args.clone(),
-                        }
-                    };
-                    progress(Progress::Info(format!(
-                        "Running {}",
-                        file.file_name().unwrap_or_default().to_string_lossy()
-                    )));
-                    let code = self.run(bottle_name, mode, opts)?;
-                    if !spec.ok_exit_codes.contains(&code) {
-                        return Err(Error::CommandFailed {
-                            command: format!("{} installer", r.name),
-                            status: format!("exit code {code}"),
-                        });
-                    }
-                    reboot_requested |= code == 3010 || code == 1641;
-                }
-            }
-            self.wait(bottle_name)?;
+            let builtins = set_aside_builtins(&bottle, &r.replace_builtin)?;
+            let ran = self.run_installer(bottle_name, r, spec, &file, progress);
+            restore_builtins(&builtins)?;
             if spec.winver.is_some() {
                 let back = r
                     .winver
                     .clone()
                     .or_else(|| bottle.windows_version().map(str::to_string))
                     .unwrap_or_else(|| "win10".into());
-                self.set_winver(bottle_name, &back)?;
+                let restored = self.set_winver(bottle_name, &back);
+                // The installer's own error matters more than this one.
+                reboot_requested |= ran?;
+                restored?;
+            } else {
+                reboot_requested |= ran?;
             }
         } else if let Some(id) = r.steam_id.as_deref().filter(|_| r.is_steam_game()) {
             let steam =
@@ -680,10 +933,10 @@ impl<'a> Installer<'a> {
                 },
                 LaunchOptions::default(),
             )?;
-            if !step.ok_exit_codes.contains(&code) {
+            if !exit_ok(code, &step.ok_exit_codes) {
                 return Err(Error::CommandFailed {
                     command: step.program.clone(),
-                    status: format!("exit code {code}"),
+                    status: exit_status(code),
                 });
             }
             self.wait(bottle_name)?;
@@ -756,9 +1009,138 @@ impl<'a> Installer<'a> {
     }
 }
 
+/// Where Wine's own copy of a DLL waits while an installer runs.
+const ASIDE: &str = "cr-builtin";
+
+/// Wine marks its own DLLs with this text in the DOS stub.
+fn is_wine_builtin(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path).is_ok_and(|f| f.take(4096).read_to_end(&mut head).is_ok())
+        && head.windows(16).any(|w| w == b"Wine builtin DLL")
+}
+
+/// Moves Wine's copies of `dlls` out of the way; returns where they were.
+fn set_aside_builtins(bottle: &Bottle, dlls: &[String]) -> Result<Vec<PathBuf>> {
+    let mut moved = Vec::new();
+    for dir in ["windows/system32", "windows/syswow64"] {
+        for dll in dlls {
+            let path = bottle.drive_c().join(dir).join(dll);
+            if is_wine_builtin(&path) {
+                fs::rename(&path, path.with_extension(ASIDE)).at(&path)?;
+                moved.push(path);
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// Puts back each copy the installer did not replace.
+fn restore_builtins(moved: &[PathBuf]) -> Result<()> {
+    for path in moved {
+        let aside = path.with_extension(ASIDE);
+        if path.exists() {
+            fs::remove_file(&aside).at(&aside)?;
+        } else {
+            fs::rename(&aside, path).at(&aside)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `code` is one of the Windows exit codes in `ok`. Wine hands Unix
+/// only the low 8 bits (3010 arrives as 194, -9 as 247), so that is what is
+/// compared.
+fn exit_ok(code: i32, ok: &[i32]) -> bool {
+    code >= 0 && ok.iter().any(|c| c & 0xff == code & 0xff)
+}
+
+fn exit_status(code: i32) -> String {
+    format!("exit code {code} (Wine passes on only the low 8 bits)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installer_already_on_this_mac_is_reused_not_downloaded() {
+        let t = tempfile::tempdir().unwrap();
+        let (cache, mine) = (t.path().join("cache"), t.path().join("redist"));
+        fs::create_dir_all(&mine).unwrap();
+        let installer = mine.join("vcredist_x86.exe");
+        fs::write(&installer, "the real installer").unwrap();
+        let sha = sha256_file(&installer).unwrap();
+        let local = crate::local::LocalSearch {
+            spotlight: false,
+            dirs: vec![mine],
+        };
+        let mut said = Vec::new();
+        // The URL cannot be reached, so only a local copy can satisfy this.
+        let (file, got) = fetch_with(
+            &local,
+            "https://example.invalid/dl/vcredist_x86.exe",
+            Some(&sha),
+            Some("vcredist_2010_x86.exe"),
+            &cache,
+            &mut |p| said.push(p),
+        )
+        .unwrap();
+        assert_eq!(got, sha);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the real installer");
+        assert!(file.starts_with(&cache), "{file:?}");
+        assert!(
+            said.iter()
+                .any(|p| matches!(p, Progress::Info(m) if m.contains("no download needed"))),
+            "{said:?}"
+        );
+        // From then on it is the app's own cached copy.
+        assert_eq!(
+            cached_path(
+                "https://example.invalid/dl/vcredist_x86.exe",
+                Some(&sha),
+                Some("vcredist_2010_x86.exe"),
+                &cache
+            ),
+            Some(file)
+        );
+    }
+
+    #[test]
+    fn prefetch_fills_the_cache_for_several_installers_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (cache, mine) = (t.path().join("cache"), t.path().join("redist"));
+        fs::create_dir_all(&mine).unwrap();
+        let mut items = Vec::new();
+        for n in 0..6 {
+            let f = mine.join(format!("pkg{n}.exe"));
+            fs::write(&f, format!("package {n}")).unwrap();
+            items.push((
+                format!("https://example.invalid/pkg{n}.exe"),
+                Some(sha256_file(&f).unwrap()),
+                None,
+            ));
+        }
+        std::env::set_var("CROSSREVERSE_INSTALLER_DIRS", &mine);
+        prefetch(&items, &cache, &mut |_| {});
+        std::env::remove_var("CROSSREVERSE_INSTALLER_DIRS");
+        for (url, sha, _) in &items {
+            assert!(
+                cached_path(url, sha.as_deref(), None, &cache).is_some(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_codes_match_by_low_byte() {
+        assert!(exit_ok(0, &[0]));
+        assert!(exit_ok(194, &[0, 3010]));
+        assert!(exit_ok(105, &[1641]));
+        assert!(exit_ok(247, &[0, -9]));
+        assert!(!exit_ok(67, &[0, 3010])); // 1603
+        assert!(!exit_ok(194, &[0]));
+        assert!(!exit_ok(-1, &[0, -1])); // killed by a signal
+    }
 
     #[test]
     fn z_paths_and_hashes() {

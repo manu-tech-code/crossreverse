@@ -17,7 +17,9 @@ case "$1" in
     echo "arch=$WINEARCH" > "$WINEPREFIX/wineboot.txt"
     printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/user.reg" ;;
   winecfg) echo "$3" > "$WINEPREFIX/winver.txt" ;;
-  *) env | sort > "$WINEPREFIX/last-env.txt"; exit "${FAKE_EXIT:-0}" ;;
+  *) env | sort > "$WINEPREFIX/last-env.txt"
+     [ -n "$FAKE_ERR" ] && echo "$FAKE_ERR" >&2
+     exit "${FAKE_EXIT:-0}" ;;
 esac
 "#;
 
@@ -302,6 +304,58 @@ fn helpful_errors() {
         .contains("not a usable Wine runtime"));
 }
 
+#[test]
+fn failed_runs_say_why() {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    f.ok(&["bottle", "create", "b"]);
+    let run = |err: &str, code: &str| {
+        Command::new(env!("CARGO_BIN_EXE_crossreverse"))
+            .args(["run", "app.exe"])
+            .env("CROSSREVERSE_HOME", f.path().join("home"))
+            .env("CROSSREVERSE_NO_DISCOVERY", "1")
+            .env("HOME", f.path())
+            .env("FAKE_ERR", err)
+            .env("FAKE_EXIT", code)
+            .output()
+            .unwrap()
+    };
+
+    // A named cause, with what to try and where the log is.
+    let out = run(
+        "err:module:import_dll Library MSVCP140.dll (which is needed by app.exe) not found",
+        "1",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        err.contains("did not run") && err.contains("MSVCP140.dll") && err.contains("vcrun2022"),
+        "{err}"
+    );
+    let log = err
+        .lines()
+        .find_map(|l| l.strip_prefix("Log: "))
+        .expect(&err);
+    assert!(Path::new(log).exists());
+
+    // No output at all still produces an explanation.
+    let out = run("", "9");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("exit code 9"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A clean run is silent.
+    let out = run("", "0");
+    assert!(out.status.success() && out.stderr.is_empty());
+}
+
 /// Unicode .lnk with a LinkInfo local base path (MS-SHLLINK).
 fn lnk_bytes(target: &str) -> Vec<u8> {
     let mut d = vec![0u8; 0x4c];
@@ -556,4 +610,137 @@ fn unlisted_install_and_recipe_listing() {
         .unwrap()
         .contains("\"unlisted\""));
     assert!(f.err(&["install"]).contains("--installer"));
+}
+
+/// A fake runtime with one recipe at `home/recipes/t.toml` and its installer.
+fn recipe_fixture(recipe_body: &str) -> Fixture {
+    let f = Fixture::new(&["wined3d.so"]);
+    f.ok(&[
+        "runtime",
+        "add",
+        "fake",
+        f.path().join("runtime").to_str().unwrap(),
+    ]);
+    let setup = f.path().join("setup.exe");
+    fs::write(&setup, "installer").unwrap();
+    let recipes = f.path().join("home/recipes");
+    fs::create_dir_all(&recipes).unwrap();
+    fs::write(
+        recipes.join("t.toml"),
+        recipe_body.replace("URL", &format!("file://{}", setup.display())),
+    )
+    .unwrap();
+    f.ok(&["bottle", "create", "T", "--template", "win10_64"]);
+    f
+}
+
+impl Fixture {
+    fn install_t(&self, installer_exit: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_crossreverse"))
+            .args(["install", "t", "--bottle", "T"])
+            .env("CROSSREVERSE_HOME", self.path().join("home"))
+            .env("CROSSREVERSE_NO_DISCOVERY", "1")
+            .env("HOME", self.path())
+            .env("FAKE_EXIT", installer_exit)
+            .output()
+            .unwrap()
+    }
+
+    fn read(&self, bottle_file: &str) -> String {
+        fs::read_to_string(self.bottle("T").join(bottle_file)).unwrap()
+    }
+}
+
+const NEEDS_DLL: &str = r#"id = "t"
+name = "T"
+dll_overrides = { mscoree = "n" }
+[installer]
+url = "URL"
+winver = "win7"
+ok_exit_codes = [0, 3010]
+[verify]
+native_dlls = ['C:\windows\system32\d3dx9_43.dll']
+"#;
+
+/// Wine's stand-in DLL: the signature sits right after the DOS header.
+fn write_dll(f: &Fixture, signature: &[u8]) {
+    let mut bytes = vec![0u8; 0x40];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes.extend_from_slice(signature);
+    bytes.resize(0x80, 0);
+    let dir = f.bottle("T").join("drive_c/windows/system32");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("d3dx9_43.dll"), bytes).unwrap();
+}
+
+#[test]
+fn truncated_reboot_exit_code_succeeds_and_restarts() {
+    let f = recipe_fixture(NEEDS_DLL);
+    write_dll(&f, b"real code");
+    // 3010 as Wine reports it.
+    let out = f.install_t("194");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(f.read("calls.log").contains("wine wineboot -r"));
+    assert_eq!(f.read("winver.txt").trim(), "win10");
+    assert!(f.read("bottle.conf").contains("\"mscoree\""));
+}
+
+#[test]
+fn failed_installer_restores_windows_version_and_overrides() {
+    let f = recipe_fixture(NEEDS_DLL);
+    let out = f.install_t("67"); // 1603
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("exit code 67"), "{err}");
+    let calls = f.read("calls.log");
+    assert!(calls.contains("winecfg -v win7"), "{calls}");
+    assert_eq!(f.read("winver.txt").trim(), "win10");
+    let conf = f.read("bottle.conf");
+    assert!(
+        !conf.contains("mscoree") && !conf.contains("\"t\""),
+        "{conf}"
+    );
+}
+
+#[test]
+fn silent_no_op_fails_verification() {
+    let f = recipe_fixture(NEEDS_DLL);
+    for signature in [&b"Wine builtin DLL"[..], b"Wine placeholder DLL"] {
+        write_dll(&f, signature);
+        let out = f.install_t("0");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains("still Wine's own DLL"), "{err}");
+        assert!(!f.read("bottle.conf").contains("mscoree"));
+    }
+}
+
+#[test]
+fn dependency_recorded_but_missing_is_installed_again() {
+    let f = recipe_fixture(
+        r#"id = "t"
+name = "T"
+[installer]
+url = "URL"
+[verify]
+files = ['C:\marker.txt']
+"#,
+    );
+    let marker = f.bottle("T").join("drive_c/marker.txt");
+    fs::write(&marker, "x").unwrap();
+    assert!(f.install_t("0").status.success());
+    fs::write(
+        f.path().join("home/recipes/app.toml"),
+        "id = \"app\"\nname = \"App\"\ndependencies = [\"t\"]\n",
+    )
+    .unwrap();
+    let out = f.ok(&["install", "app", "--bottle", "T"]);
+    assert!(out.contains("Already present: t"), "{out}");
+    fs::remove_file(&marker).unwrap();
+    let err = f.err(&["install", "app", "--bottle", "T"]);
+    assert!(err.contains("marker.txt"), "{err}");
 }

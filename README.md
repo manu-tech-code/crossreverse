@@ -110,6 +110,22 @@ Other commands (see `crossreverse --help`):
 * Running: `start DOC`, `shell`, `quit [--wait]`, `env`, `run --dry-run`
 * Other: `doctor`, `update check | download | feed URL`
 
+## Windows dependencies in new bottles
+
+A new bottle has Wine Mono (for .NET programs) when the runtime ships it.
+Once you accept Microsoft's license terms (the box in **New Bottle**, or
+`bottle create NAME --accept-microsoft-terms`), new bottles also have
+Visual C++ 2015-2022, 32-bit and 64-bit.
+
+The first bottle for a runtime installs these into a hidden base bottle
+(`Bottles/.base`); later ones are APFS clones of it, made in about a second.
+The base is rebuilt when the runtime changes. If it cannot be built, you get
+the bottle without Microsoft's packages and a message saying why.
+
+.NET Framework 4.8 is optional (`--dotnet48`): it is slow to install and
+turns Wine Mono off in that bottle. `bottle create --bare` skips
+Microsoft's packages. Delete `Bottles/.base` to download them afresh.
+
 ## Old games and "unsupported resolution"
 
 Old 4:3 games (DirectX 9, 8 or DirectDraw) ask for display modes such as

@@ -1,4 +1,6 @@
-// Draws the CrossReverse app icon (original artwork) as a 1024x1024 PNG.
+// Draws the CrossReverse app icon (original artwork) as a 1024x1024 PNG:
+// a window on one side, a rounded app tile on the other, and two arrows
+// passing between them. Artwork source: packaging/logos/08-bridge.svg.
 // Usage: swift packaging/make-icon.swift out.png
 import AppKit
 
@@ -11,46 +13,59 @@ NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
 let ctx = NSGraphicsContext.current!.cgContext
 
-// Rounded-square background with a diagonal gradient.
+// The SVG is drawn on a 256 unit canvas whose tile spans 16...240. The icon uses the
+// macOS icon grid instead (an 824 pt tile inset by 100), so map SVG units onto that.
 let inset: CGFloat = 100
+let k: CGFloat = (size - 2 * inset) / 224
+func X(_ x: CGFloat) -> CGFloat { inset + (x - 16) * k }
+func Y(_ y: CGFloat) -> CGFloat { size - (inset + (y - 16) * k) } // SVG y runs downwards
+func P(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: X(x), y: Y(y)) }
+func R(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+    CGRect(x: X(x), y: Y(y + h), width: w * k, height: h * k)
+}
+
+let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+let amber = CGColor(red: 1, green: 0.788, blue: 0.302, alpha: 1)
+
+// Rounded-square background with a diagonal gradient.
 let bg = CGRect(x: inset, y: inset, width: size - 2 * inset, height: size - 2 * inset)
-let bgPath = CGPath(roundedRect: bg, cornerWidth: 185, cornerHeight: 185, transform: nil)
 ctx.saveGState()
-ctx.addPath(bgPath)
+ctx.addPath(CGPath(roundedRect: bg, cornerWidth: 185, cornerHeight: 185, transform: nil))
 ctx.clip()
-let colors = [CGColor(red: 0.07, green: 0.36, blue: 0.47, alpha: 1), CGColor(red: 0.29, green: 0.16, blue: 0.49, alpha: 1)] as CFArray
+let colors = [CGColor(red: 0.059, green: 0.541, blue: 0.416, alpha: 1), // #0f8a6a
+              CGColor(red: 0.071, green: 0.290, blue: 0.541, alpha: 1)] as CFArray // #124a8a
 let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
 ctx.drawLinearGradient(grad, start: CGPoint(x: bg.minX, y: bg.maxY), end: CGPoint(x: bg.maxX, y: bg.minY), options: [])
 ctx.restoreGState()
 
-// A window frame (Windows app) ...
-ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
-ctx.setLineWidth(34)
-let win = CGRect(x: 300, y: 330, width: 424, height: 330)
-ctx.addPath(CGPath(roundedRect: win, cornerWidth: 36, cornerHeight: 36, transform: nil))
-ctx.strokePath()
-ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
-ctx.fill(CGRect(x: 300, y: 590, width: 424, height: 70))
-// ... with four panes.
-ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.35))
-for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-    ctx.fill(CGRect(x: 350 + CGFloat(dx) * 170, y: 380 + CGFloat(dy) * 100, width: 150, height: 80))
+// The window: four panes.
+ctx.setFillColor(white)
+for dx in [0, 31] as [CGFloat] {
+    for dy in [0, 31] as [CGFloat] {
+        ctx.addPath(CGPath(roundedRect: R(44 + dx, 100 + dy, 25, 25), cornerWidth: 3 * k, cornerHeight: 3 * k, transform: nil))
+        ctx.fillPath()
+    }
 }
-// Circular "reverse" arrow around it.
-ctx.setStrokeColor(CGColor(red: 0.98, green: 0.78, blue: 0.30, alpha: 1))
-ctx.setLineWidth(40)
-ctx.setLineCap(.round)
-let c = CGPoint(x: 512, y: 495)
-ctx.addArc(center: c, radius: 300, startAngle: .pi * 0.15, endAngle: .pi * 1.75, clockwise: false)
+
+// The app tile: a rounded outline with a dot.
+ctx.setStrokeColor(white)
+ctx.setLineWidth(10 * k)
+ctx.addPath(CGPath(roundedRect: R(166, 98, 50, 62), cornerWidth: 20 * k, cornerHeight: 20 * k, transform: nil))
 ctx.strokePath()
-let tipAngle = CGFloat.pi * 0.15
-let tip = CGPoint(x: c.x + 300 * cos(tipAngle), y: c.y + 300 * sin(tipAngle))
-ctx.setFillColor(CGColor(red: 0.98, green: 0.78, blue: 0.30, alpha: 1))
-ctx.move(to: CGPoint(x: tip.x + 70, y: tip.y + 10))
-ctx.addLine(to: CGPoint(x: tip.x - 60, y: tip.y + 40))
-ctx.addLine(to: CGPoint(x: tip.x + 10, y: tip.y - 85))
-ctx.closePath()
-ctx.fillPath()
+ctx.setFillColor(white)
+ctx.fillEllipse(in: R(183, 121, 16, 16))
+
+// Two arrows passing between them.
+ctx.setLineWidth(9 * k)
+ctx.setLineCap(.round)
+ctx.setLineJoin(.round)
+func arrow(_ color: CGColor, _ points: [CGPoint], _ head: [CGPoint]) {
+    ctx.setStrokeColor(color)
+    ctx.move(to: points[0]); ctx.addLine(to: points[1]); ctx.strokePath()
+    ctx.move(to: head[0]); ctx.addLine(to: head[1]); ctx.addLine(to: head[2]); ctx.strokePath()
+}
+arrow(white, [P(106, 116), P(146, 116)], [P(136, 106), P(148, 116), P(136, 126)])
+arrow(amber, [P(150, 144), P(110, 144)], [P(120, 134), P(108, 144), P(120, 154)])
 
 NSGraphicsContext.restoreGraphicsState()
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

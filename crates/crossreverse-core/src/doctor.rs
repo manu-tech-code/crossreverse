@@ -159,6 +159,51 @@ pub fn apply(
     }
 }
 
+/// Readiness of an arm64-native Wine host: macOS version, entitlement for
+/// Windows ARM64 code, and an x86 emulator for ordinary Windows programs.
+fn arm64_host_checks(rt: &crate::runtime::WineRuntime) -> Vec<Check> {
+    let mut out = Vec::new();
+    let (major, minor) = crate::launcher::macos_version();
+    if (major, minor) < (26, 5) {
+        out.push(check(
+            &format!("runtime {} macOS", rt.name),
+            Status::Warn,
+            format!("arm64 Wine needs macOS 26.5 or later (this Mac: {major}.{minor}); upstream Wine 11.23 may require 27"),
+            Some("update macOS, or use an x86_64 runtime under Rosetta"),
+        ));
+    }
+    if !rt.has_cross_arch_entitlement() {
+        out.push(check(
+            &format!("runtime {} signing", rt.name),
+            Status::Warn,
+            "loader lacks the com.apple.developer.cross-architecture-support entitlement",
+            Some("use a build signed with it (needs a provisioning profile for this Mac)"),
+        ));
+    } else if !rt.has_provisioning_profile() {
+        out.push(check(
+            &format!("runtime {} signing", rt.name),
+            Status::Fail,
+            "loader has the cross-architecture entitlement but no provisioning profile: macOS will kill it at launch",
+            Some("rebuild Wine with PROVISIONING_PROFILE=<profile for this Mac> and CODESIGN_IDENTITY set"),
+        ));
+    }
+    match rt.x86_emulator() {
+        Some(e) => out.push(check(
+            &format!("runtime {} x86 emulator", rt.name),
+            Status::Ok,
+            e,
+            None,
+        )),
+        None => out.push(check(
+            &format!("runtime {} x86 emulator", rt.name),
+            Status::Warn,
+            "no FEX/Box64 module in lib/wine: x86 Windows programs will not run",
+            Some("use a build that bundles an x86 emulator"),
+        )),
+    }
+    out
+}
+
 pub fn is_apple_silicon() -> bool {
     std::env::consts::ARCH == "aarch64"
         || Command::new("/usr/sbin/sysctl")
@@ -212,6 +257,13 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
         None,
     ));
 
+    let x86_hosts: Vec<String> = runtimes
+        .list()
+        .into_iter()
+        .flatten()
+        .filter(|rt| rt.host_arch.needs_rosetta())
+        .map(|rt| rt.name)
+        .collect();
     if rosetta_available() {
         out.push(check(
             "Rosetta 2",
@@ -228,7 +280,14 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
             check(
                 "Rosetta 2",
                 Status::Fail,
-                "not installed: Wine for macOS is x86_64 and needs Rosetta",
+                if x86_hosts.is_empty() {
+                    "not installed: Windows x86 code still needs an x86_64 translator".to_string()
+                } else {
+                    format!(
+                        "not installed: x86_64 Wine ({}) needs Rosetta",
+                        x86_hosts.join(", ")
+                    )
+                },
                 Some(ROSETTA_FIX),
             )
             .with(Fix::InstallRosetta),
@@ -288,7 +347,12 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
     for r in &list {
         match r {
             Ok(rt) => {
-                let mut detail = format!("{} at {}", rt.layout.as_str(), rt.root.display());
+                let mut detail = format!(
+                    "{} {} host at {}",
+                    rt.layout.as_str(),
+                    rt.host_arch.as_str(),
+                    rt.root.display()
+                );
                 if let Some(v) = rt.version() {
                     detail = format!("{v}, {detail}");
                 }
@@ -299,6 +363,9 @@ pub fn run(settings: &Settings, store: &BottleStore, runtimes: &RuntimeRegistry)
                     if quarantined { format!("{detail} (quarantined by Gatekeeper)") } else { detail },
                     quarantined.then_some("open the runtime once from Finder, or remove the quarantine attribute if you trust it"),
                 ));
+                if !rt.host_arch.needs_rosetta() && is_apple_silicon() {
+                    out.extend(arm64_host_checks(rt));
+                }
             }
             Err((name, e)) => out.push(check(
                 &format!("runtime {name}"),

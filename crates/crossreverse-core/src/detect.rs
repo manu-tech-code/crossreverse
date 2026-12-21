@@ -10,10 +10,11 @@
 //!   `[verify]` describes (`installedkeypattern` and friends).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::bottle::Bottle;
+use crate::bottle::{Bottle, WineArch};
 use crate::desktop::windows_to_unix;
 use crate::recipe::{Catalog, Recipe, VerifySpec};
 use crate::registry::Hive;
@@ -110,7 +111,6 @@ pub struct FoundInstaller {
 const INSTALLER_EXTS: &[&str] = &["exe", "msi", "zip"];
 
 fn is_pe(path: &Path) -> bool {
-    use std::io::Read;
     let mut buf = [0u8; 2];
     fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut buf))
@@ -484,7 +484,34 @@ pub fn verify(bottle: &Bottle, spec: &VerifySpec) -> VerifyResult {
             res.missing.push(f.clone());
         }
     }
+    for f in &spec.native_dlls {
+        if bottle.arch() == WineArch::Win32 && f.to_ascii_lowercase().contains("\\syswow64\\") {
+            continue;
+        }
+        match windows_to_unix(&bottle.path, f).filter(|p| p.is_file()) {
+            Some(p) if !is_wine_dll(&p) => res.found.push(f.clone()),
+            Some(_) => {
+                res.ok = false;
+                res.missing.push(format!("{f} (still Wine's own DLL)"));
+            }
+            None => {
+                res.ok = false;
+                res.missing.push(f.clone());
+            }
+        }
+    }
     res
+}
+
+/// Whether a DLL is one Wine generated: builtins and the placeholders in a
+/// new bottle carry a signature right after the DOS header.
+fn is_wine_dll(path: &Path) -> bool {
+    let mut head = [0u8; 0x60];
+    let n = fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let sig = head.get(0x40..n).unwrap_or_default();
+    sig.starts_with(b"Wine builtin DLL") || sig.starts_with(b"Wine placeholder DLL")
 }
 
 #[cfg(test)]
@@ -601,6 +628,7 @@ mod tests {
                 key_pattern: Some("GreatGame_is1".into()),
                 display_pattern: None,
                 files: vec!["%ProgramFiles%\\Great\\g*.exe".into()],
+                native_dlls: vec![],
             },
         );
         assert!(ok.ok, "{ok:?}");
@@ -610,6 +638,7 @@ mod tests {
                 key_pattern: None,
                 display_pattern: Some("Other*".into()),
                 files: vec!["C:\\missing.exe".into()],
+                native_dlls: vec![],
             },
         );
         assert!(!bad.ok);

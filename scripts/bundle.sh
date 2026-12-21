@@ -47,7 +47,7 @@ sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # App icon (drawn by packaging/make-icon.swift).
-if [ ! -f "$BUILD/AppIcon.icns" ]; then
+if [ ! -f "$BUILD/AppIcon.icns" ] || [ packaging/make-icon.swift -nt "$BUILD/AppIcon.icns" ]; then
   swift packaging/make-icon.swift "$BUILD/AppIcon.png" >/dev/null
   SET="$BUILD/AppIcon.iconset"
   rm -rf "$SET"; mkdir -p "$SET"

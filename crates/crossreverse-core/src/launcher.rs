@@ -10,15 +10,17 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bottle::{
     Bottle, WineArch, BOTTLE_MARKER, FLAG_AUTO_GRAPHICS, FLAG_DLSS, FLAG_HIGH_RES,
-    FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE,
+    FLAG_HIGH_RES_APPLIED, FLAG_METAL_HUD, SECTION_BOTTLE, SECTION_DLL,
 };
 use crate::compat::{CompatRule, RuleSet};
+use crate::diagnose::{Diagnosis, Ended};
 use crate::error::{Error, IoContext, Result};
 use crate::graphics::{self, BackendPlan, GraphicsBackend, ACTIVE_BACKEND_VAR, BACKEND_VAR};
 use crate::lock::BottleLock;
@@ -57,6 +59,9 @@ pub struct LaunchOptions {
     /// Extra environment variables, highest priority (`--env K=V`).
     pub extra_env: Vec<(String, String)>,
     pub workdir: Option<PathBuf>,
+    /// Stop waiting for an attached program after this long and report it
+    /// as failed (setup steps that must not hang). `None` waits for ever.
+    pub timeout: Option<Duration>,
     /// Skip the runtime-changed `wineboot -u`.
     pub no_upgrade: bool,
     /// Override the runtime for this launch only.
@@ -64,25 +69,37 @@ pub struct LaunchOptions {
     /// Start in its own process group and return without waiting
     /// (used by launcher apps so the applet can quit).
     pub detach: bool,
+    /// Record the program's output in a log file in the bottle's log folder
+    /// (unless `log_file` names one) so a failure can be explained. For
+    /// callers with no terminal to show output on; implied by `detach`.
+    pub capture: bool,
     /// For `RunMode::Start`: have `start` wait for the program, so the
     /// process we watch lasts as long as the program does instead of
     /// handing off and exiting at once.
     pub wait: bool,
 }
 
+/// How long a detached launch is watched before it is reported as running.
+/// A program that dies at startup (missing DLL, bad exe, crash) does so well
+/// within this.
+pub const DETACH_WATCH: Duration = Duration::from_secs(6);
+
+/// The longer watch the app uses: it stays open anyway, and some programs
+/// take a while to give up.
+pub const APP_WATCH: Duration = Duration::from_secs(15);
+
+/// How much of a captured log is read to explain a failure. Generous, so
+/// that early lines are not lost behind a chatty program.
+const LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `WINEDEBUG` used when output is captured for diagnosis: errors and process
+/// starts only, so logs stay small and the launch stays fast.
+pub const CAPTURE_DEBUG_CHANNELS: &str = "-all,err+all,+pid,+process";
+
 /// Default `WINEDEBUG` when a log file is requested; matches the channels
 /// CrossOver enables for its "debug log" option.
 pub const LOG_DEBUG_CHANNELS: &str =
     "+timestamp,+pid,+seh,+unwind,+process,+module,+loaddll,+threadname";
-
-/// What a watched launch did within its grace period.
-#[derive(Debug)]
-pub enum Watched {
-    /// Still running when the watch ended.
-    Running,
-    /// Quit `after` this long, with this status.
-    Exited { status: ExitStatus, after: Duration },
-}
 
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
@@ -99,6 +116,10 @@ pub struct PreparedLaunch {
     pub workdir: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub detach: bool,
+    /// Capture output to an automatic log (see [`LaunchOptions::capture`]).
+    pub capture: bool,
+    /// How long a detached launch is watched for an early exit.
+    pub watch: Duration,
     pub needs_upgrade: bool,
     /// Id of the compatibility rule applied, if any.
     pub compat_rule: Option<String>,
@@ -115,6 +136,8 @@ pub struct PreparedLaunch {
     /// High-resolution (Retina) mode to write into the prefix registry.
     pub retina_update: Option<bool>,
     pub warnings: Vec<String>,
+    /// See [`LaunchOptions::timeout`].
+    pub timeout: Option<Duration>,
 }
 
 /// The Unix file a run mode will execute, for import inspection.
@@ -140,18 +163,21 @@ fn program_file(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
 
 /// Major macOS version (e.g. 14 for Sonoma), 0 when unknown.
 pub fn macos_major() -> u32 {
+    macos_version().0
+}
+
+/// (major, minor) macOS version, (0, 0) when unknown.
+pub fn macos_version() -> (u32, u32) {
     Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
         .output()
         .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .split('.')
-                .next()
-                .and_then(|m| m.parse().ok())
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut it = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+            (it.next().unwrap_or(0), it.next().unwrap_or(0))
         })
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
 }
 
 pub struct Launcher<'a> {
@@ -358,17 +384,20 @@ impl<'a> Launcher<'a> {
             None => env.remove(BACKEND_VAR),
         };
         env.insert(ACTIVE_BACKEND_VAR.into(), plan.backend.to_string());
-        // .NET 7/8 W^X breaks under Rosetta (CrossOver sets the same).
-        env.insert("DOTNET_EnableWriteXorExecute".into(), "0".into());
-        // Advertise AVX to x86_64 code under Rosetta unless explicitly disabled
-        // ("0" or empty means unset, because Rosetta treats any value as on).
-        match bottle_val("ROSETTA_ADVERTISE_AVX").or_else(|| host("ROSETTA_ADVERTISE_AVX")) {
-            Some(v) if v.is_empty() || v == "0" => {
-                env.remove("ROSETTA_ADVERTISE_AVX");
-                env_remove.push("ROSETTA_ADVERTISE_AVX".into());
-            }
-            _ => {
-                env.insert("ROSETTA_ADVERTISE_AVX".into(), "1".into());
+        // Rosetta-only tweaks; an arm64-native Wine host does not run under Rosetta.
+        if runtime.host_arch.needs_rosetta() {
+            // .NET 7/8 W^X breaks under Rosetta (CrossOver sets the same).
+            env.insert("DOTNET_EnableWriteXorExecute".into(), "0".into());
+            // Advertise AVX to x86_64 code under Rosetta unless explicitly disabled
+            // ("0" or empty means unset, because Rosetta treats any value as on).
+            match bottle_val("ROSETTA_ADVERTISE_AVX").or_else(|| host("ROSETTA_ADVERTISE_AVX")) {
+                Some(v) if v.is_empty() || v == "0" => {
+                    env.remove("ROSETTA_ADVERTISE_AVX");
+                    env_remove.push("ROSETTA_ADVERTISE_AVX".into());
+                }
+                _ => {
+                    env.insert("ROSETTA_ADVERTISE_AVX".into(), "1".into());
+                }
             }
         }
         let debug = opts
@@ -378,15 +407,22 @@ impl<'a> Launcher<'a> {
             .unwrap_or_else(|| {
                 if opts.log_file.is_some() {
                     LOG_DEBUG_CHANNELS.into()
+                } else if opts.capture || opts.detach {
+                    CAPTURE_DEBUG_CHANNELS.into()
                 } else {
                     "-all".into()
                 }
             });
         env.insert("WINEDEBUG".into(), debug);
+        let mut bottle_overrides = bottle.dll_overrides();
+        if bottle.template_revision() < 4 {
+            // Takes effect now; the BuiltinXInput step saves it.
+            crate::template::builtin_xinput(&mut bottle_overrides);
+        }
         let overrides = merge_dll_overrides(&[
             plan.overrides.clone(),
             extra_overrides,
-            bottle.dll_overrides(),
+            bottle_overrides,
             parse_dll_overrides(&bottle_val("WINEDLLOVERRIDES").unwrap_or_default()),
             parse_dll_overrides(
                 rule.as_ref()
@@ -434,7 +470,9 @@ impl<'a> Launcher<'a> {
             && !matches!(mode, RunMode::Wineserver { .. })
             && want_retina != applied_retina)
             .then_some(want_retina);
+        let workdir = resolve_workdir(opts.workdir.as_deref(), &bottle);
         Ok(PreparedLaunch {
+            timeout: opts.timeout,
             bottle,
             runtime,
             requested_backend: requested,
@@ -443,9 +481,11 @@ impl<'a> Launcher<'a> {
             env,
             env_remove,
             argv,
-            workdir: opts.workdir.clone(),
+            workdir,
             log_file: opts.log_file.clone(),
             detach: opts.detach,
+            capture: opts.capture || opts.detach,
+            watch: DETACH_WATCH,
             needs_upgrade,
             compat_rule: rule.map(|r| r.id),
             mode_emulation,
@@ -564,6 +604,17 @@ impl<'a> Launcher<'a> {
                     }
                 }
                 UpgradeStep::ResyncLaunchers => resync = true,
+                UpgradeStep::BuiltinXInput => {
+                    let mut o = p.bottle.dll_overrides();
+                    if crate::template::builtin_xinput(&mut o) {
+                        for (dll, mode) in o
+                            .iter()
+                            .filter(|(d, _)| d.eq_ignore_ascii_case("xinput1_3"))
+                        {
+                            p.bottle.config.set(SECTION_DLL, dll, mode);
+                        }
+                    }
+                }
             }
         }
         p.bottle
@@ -575,8 +626,55 @@ impl<'a> Launcher<'a> {
         Ok(resync)
     }
 
-    /// Everything up to and including starting the process.
-    fn start(&self, mut p: PreparedLaunch) -> Result<std::process::Child> {
+    /// Runs a short query inside the bottle and returns its exit code and
+    /// standard output. No setup or upgrade runs first and the bottle lock is
+    /// not taken, so it is safe while programs are running. Gives up (and
+    /// kills the command) after `limit`.
+    pub fn capture(
+        &self,
+        bottle: &str,
+        mode: RunMode,
+        limit: Duration,
+    ) -> Result<(Option<i32>, String)> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let p = self.prepare(Some(bottle), mode, &opts)?;
+        let mut c = command(&p);
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().at(&p.argv[0])?;
+        // Read on a thread so a chatty command cannot fill the pipe and stall.
+        let mut out = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(o) = out.as_mut() {
+                let mut b = Vec::new();
+                let _ = std::io::Read::read_to_end(o, &mut b);
+                s = String::from_utf8_lossy(&b).into_owned();
+            }
+            s
+        });
+        let status = wait_limited(&mut child, limit, &p.argv[0])?;
+        let text = reader.join().unwrap_or_default();
+        Ok((status.and_then(|s| s.code()), text))
+    }
+
+    /// Runs a prepared launch and waits for it. Callers that can tell the
+    /// user what went wrong should use [`Launcher::execute_reported`].
+    pub fn execute(&self, p: PreparedLaunch) -> Result<ExitStatus> {
+        let r = self.execute_reported(p)?;
+        Ok(r.status
+            .unwrap_or_else(|| std::os::unix::process::ExitStatusExt::from_raw(0)))
+    }
+
+    /// Runs a prepared launch and reports how it went: its exit, the log it
+    /// left (when output was captured) and, if it failed, why. A detached
+    /// launch is watched for [`PreparedLaunch::watch`] so a program that dies at
+    /// startup is reported instead of "started".
+    pub fn execute_reported(&self, mut p: PreparedLaunch) -> Result<LaunchReport> {
         let mut resync = false;
         {
             let _lock = BottleLock::acquire_within(&p.bottle.path, LOCK_WAIT)?;
@@ -682,46 +780,50 @@ impl<'a> Launcher<'a> {
                 log_hook_problems(&p.bottle, vec![format!("launcher resync failed: {e}")]);
             }
         }
-        spawn(&p)
-    }
-
-    /// Runs a prepared launch and waits for it.
-    pub fn execute(&self, p: PreparedLaunch) -> Result<ExitStatus> {
-        let detach = p.detach;
-        let program = p.argv[0].clone();
-        let mut child = self.start(p)?;
-        if detach {
-            // Exit status is unknown; report success once started.
-            return Ok(std::os::unix::process::ExitStatusExt::from_raw(0));
+        if p.log_file.is_none() && p.capture {
+            // Best effort: a missing log must never stop the program.
+            p.log_file = crate::logs::new_log_path(&p.bottle, &launch_label(&p.argv)).ok();
         }
-        child.wait().at(&program)
-    }
-
-    /// Starts a launch in its own process group and watches it for `grace`.
-    /// Reports whether it quit that early, and with what status, so the
-    /// caller can explain why; a program still running after `grace` is left
-    /// to run.
-    pub fn execute_watched(&self, p: PreparedLaunch, grace: Duration) -> Result<Watched> {
-        let program = p.argv[0].clone();
-        let mut child = self.start(p)?;
-        let began = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().at(&program)? {
-                return Ok(Watched::Exited {
-                    status,
-                    after: began.elapsed(),
+        let started = Instant::now();
+        let mut child = spawn(&p)?;
+        let status = if p.detach {
+            let status = wait_up_to(&mut child, p.watch).at(&p.argv[0])?;
+            if status.is_none() {
+                // Reap it when it ends, so it doesn't linger as a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
                 });
             }
-            if began.elapsed() >= grace {
-                break;
+            status
+        } else if let Some(limit) = p.timeout {
+            let Some(status) = wait_limited(&mut child, limit, &p.argv[0])? else {
+                return Err(Error::CommandFailed {
+                    command: launch_label(&p.argv),
+                    status: format!(
+                        "timed out after {} minutes and was stopped",
+                        limit.as_secs() / 60
+                    ),
+                });
+            };
+            Some(status)
+        } else {
+            Some(child.wait().at(&p.argv[0])?)
+        };
+        let output = match p.log_file.as_deref() {
+            // It quit while being watched: let the last lines arrive.
+            Some(l) if p.detach && status.is_some() => {
+                crate::diagnose::read_settled(l, LOG_READ_BYTES)
             }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        // Reap it when it ends, so it doesn't linger as a zombie.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(Watched::Running)
+            Some(l) => crate::diagnose::read_output(l, LOG_READ_BYTES),
+            None => String::new(),
+        };
+        Ok(LaunchReport::new(
+            status,
+            p.log_file.clone(),
+            &output,
+            started.elapsed(),
+            p.watch,
+        ))
     }
 
     /// Creates and initialises a bottle from `template` (CrossOver:
@@ -735,6 +837,31 @@ impl<'a> Launcher<'a> {
         description: Option<&str>,
         dll_overrides: Option<&str>,
     ) -> Result<Bottle> {
+        let bottle =
+            self.create_prefix(name, template, runtime_name, description, dll_overrides)?;
+        self.run_create_hooks(&bottle, template);
+        Ok(bottle)
+    }
+
+    pub(crate) fn run_create_hooks(&self, b: &Bottle, template: &Template) {
+        log_hook_problems(
+            b,
+            crate::hooks::run(
+                &self.settings.user_dir,
+                &b.path,
+                &b.name,
+                "create",
+                &[template.id],
+            ),
+        );
+    }
+
+    /// The runtime a new bottle would use, if it can run `template`.
+    pub(crate) fn runtime_for_new(
+        &self,
+        template: &Template,
+        runtime_name: Option<&str>,
+    ) -> Result<WineRuntime> {
         let runtime = self
             .runtimes
             .resolve(runtime_name, self.settings.default_runtime())?;
@@ -745,24 +872,70 @@ impl<'a> Launcher<'a> {
                 runtime.layout.as_str()
             )));
         }
+        Ok(runtime)
+    }
+
+    /// [`Self::create_bottle`] without the user's `create` hooks. With no
+    /// `dll_overrides`, Wine Mono and Gecko are installed when the runtime
+    /// ships them.
+    pub(crate) fn create_prefix(
+        &self,
+        name: &str,
+        template: &Template,
+        runtime_name: Option<&str>,
+        description: Option<&str>,
+        dll_overrides: Option<&str>,
+    ) -> Result<Bottle> {
+        let runtime = self.runtime_for_new(template, runtime_name)?;
+        let skip = init_overrides(&runtime);
+        let dll_overrides = dll_overrides.or(skip.as_deref());
         let path = self.store.create_dir(name)?;
         let result = self.init_bottle(name, &path, template, &runtime, description, dll_overrides);
-        match &result {
-            Ok(b) => log_hook_problems(
-                b,
-                crate::hooks::run(
-                    &self.settings.user_dir,
-                    &b.path,
-                    &b.name,
-                    "create",
-                    &[template.id],
-                ),
-            ),
-            Err(_) => {
-                let _ = fs::remove_dir_all(&path);
-            }
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&path);
         }
         result
+    }
+
+    /// Sets the bottle's Windows version and waits for it to be written.
+    pub(crate) fn set_windows_version(&self, name: &str, version: &str) -> Result<()> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let p = self.prepare(
+            Some(name),
+            RunMode::Exe {
+                program: "winecfg".into(),
+                args: vec!["-v".into(), version.into()],
+            },
+            &opts,
+        )?;
+        run_checked(&p, "winecfg -v")?;
+        wait_wineserver(&p)
+    }
+
+    /// Waits for the bottle's Wine processes to finish; with `kill`, ends
+    /// them first.
+    pub(crate) fn shut_down(&self, name: &str, kill: bool) -> Result<()> {
+        let opts = LaunchOptions {
+            no_upgrade: true,
+            ..Default::default()
+        };
+        let mut p = self.prepare(
+            Some(name),
+            RunMode::Wineserver {
+                args: vec!["-k".into()],
+            },
+            &opts,
+        )?;
+        if kill {
+            // Fails when nothing is running, which is fine.
+            let mut child = spawn(&p)?;
+            wait_limited(&mut child, WINESERVER_FLUSH_TIMEOUT, &p.argv[0])?;
+        }
+        p.argv.truncate(1);
+        wait_wineserver(&p)
     }
 
     fn init_bottle(
@@ -855,6 +1028,22 @@ impl<'a> Launcher<'a> {
     }
 }
 
+/// `WINEDLLOVERRIDES` for `wineboot --init`: turns off the Mono and Gecko
+/// steps a runtime does not ship, which would otherwise stop at a download
+/// prompt.
+fn init_overrides(rt: &WineRuntime) -> Option<String> {
+    let ships = |name: &str| {
+        fs::read_dir(rt.root.join("share/wine").join(name))
+            .is_ok_and(|mut entries| entries.next().is_some())
+    };
+    let off: Vec<&str> = [("mono", "mscoree"), ("gecko", "mshtml")]
+        .into_iter()
+        .filter(|(dir, _)| !ships(dir))
+        .map(|(_, dll)| dll)
+        .collect();
+    (!off.is_empty()).then(|| format!("{}=", off.join(",")))
+}
+
 /// Hook failures never abort; they are appended to desktopdata/hooks.log.
 fn log_hook_problems(bottle: &Bottle, problems: Vec<String>) {
     if problems.is_empty() {
@@ -926,6 +1115,24 @@ fn mode_emulation_argv(rt: &WineRuntime, on: bool) -> Vec<OsString> {
     })
 }
 
+/// Resolves the working directory, converting Windows paths (e.g. `Z:\Users\...`)
+/// to their Unix equivalents via the bottle's dosdevices symlinks.
+fn resolve_workdir(workdir: Option<&Path>, bottle: &Bottle) -> Option<PathBuf> {
+    let wd = workdir?;
+    let s = wd.to_string_lossy();
+    // Windows path: single drive letter, colon, then backslash or forward slash.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        crate::desktop::windows_to_unix(&bottle.path, &s).or_else(|| Some(wd.to_path_buf()))
+    } else {
+        Some(wd.to_path_buf())
+    }
+}
+
 /// The Unix path of the program a launch runs, when it can be found:
 /// a Unix path, a Windows path inside the bottle, or a `.lnk` target.
 fn program_unix_path(bottle: &Bottle, mode: &RunMode) -> Option<PathBuf> {
@@ -963,6 +1170,19 @@ fn command(p: &PreparedLaunch) -> Command {
 }
 
 fn spawn(p: &PreparedLaunch) -> Result<std::process::Child> {
+    // Validate the working directory early so a missing workdir does not
+    // produce a misleading "wine64: No such file or directory" error.
+    if let Some(d) = &p.workdir {
+        if !d.exists() {
+            return Err(crate::error::Error::Io {
+                path: d.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "working directory not found",
+                ),
+            });
+        }
+    }
     let mut c = command(p);
     if let Some(log) = &p.log_file {
         let f = OpenOptions::new()
@@ -1033,6 +1253,105 @@ fn run_checked(p: &PreparedLaunch, what: &str) -> Result<()> {
             command: what.to_string(),
             status: status.to_string(),
         })
+    }
+}
+
+/// The outcome of one launch.
+#[derive(Debug, Clone)]
+pub struct LaunchReport {
+    /// How it ended; `None` while a detached program was still running when
+    /// the watch ended.
+    pub status: Option<ExitStatus>,
+    /// Where its output was captured.
+    pub log_file: Option<PathBuf>,
+    pub elapsed: Duration,
+    /// An exit sooner than this counts as dying at startup.
+    pub watch: Duration,
+    pub diagnosis: Diagnosis,
+}
+
+impl LaunchReport {
+    fn new(
+        status: Option<ExitStatus>,
+        log_file: Option<PathBuf>,
+        output: &str,
+        elapsed: Duration,
+        watch: Duration,
+    ) -> Self {
+        let ended = status.map_or(Ended::Running, Ended::from_status);
+        let mut diagnosis = crate::diagnose::analyze(output, ended);
+        // A program that is still running has not failed, whatever noise it
+        // logged so far.
+        if ended == Ended::Running {
+            diagnosis.findings.retain(|f| !f.fatal);
+        }
+        LaunchReport {
+            status,
+            log_file,
+            elapsed,
+            watch,
+            diagnosis,
+        }
+    }
+
+    /// Still running after the watch window.
+    pub fn running(&self) -> bool {
+        self.status.is_none()
+    }
+
+    /// The program did not run: it failed outright, or it ended at once and
+    /// its output names a fatal cause even though it exited cleanly.
+    pub fn failed(&self) -> bool {
+        match self.status {
+            None => false,
+            Some(s) => {
+                Ended::from_status(s).is_failure()
+                    || (self.elapsed < self.watch && self.diagnosis.has_fatal())
+            }
+        }
+    }
+
+    /// What to tell the user about a failure: the cause, what to try and
+    /// where the log is. `None` when the launch did not fail.
+    pub fn failure_message(&self) -> Option<String> {
+        if !self.failed() {
+            return None;
+        }
+        let mut s = String::from("The program did not run.\n");
+        let why = self.diagnosis.explain();
+        if !why.is_empty() {
+            s.push_str(&why);
+            s.push('\n');
+        }
+        if let Some(l) = &self.log_file {
+            s.push_str(&format!("Log: {}", l.display()));
+        }
+        Some(s.trim_end().to_string())
+    }
+}
+
+/// A short name for a launch's log file: the program being run.
+fn launch_label(argv: &[OsString]) -> String {
+    argv.iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy())
+        .filter(|a| a != "start")
+        .find(|a| !a.starts_with('-') && !a.starts_with('/') || a.contains('.'))
+        .map(|a| a.into_owned())
+        .unwrap_or_else(|| "run".into())
+}
+
+/// Waits for a child for at most `limit`; `None` if it is still running.
+fn wait_up_to(child: &mut std::process::Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(Some(s));
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1210,6 +1529,63 @@ mod tests {
         exe.to_string_lossy().into_owned()
     }
 
+    /// Replaces the registered runtime's `wine` with a script.
+    fn set_wine_script(e: &Env, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let wine = e._t.path().join("rt/bin/wine");
+        fs::write(&wine, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&wine, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn failed_launches_explain_themselves() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(
+            &e,
+            "case \"$1\" in wineboot|reg) exit 0;; esac\n\
+echo 'err:module:import_dll Library VCRUNTIME140.dll (which is needed by app.exe) not found' >&2\nexit 1",
+        );
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = RunMode::Exe {
+            program: "app.exe".into(),
+            args: vec![],
+        };
+
+        // Detached (a launcher app): the failure is reported, not "started".
+        let opts = LaunchOptions {
+            detach: true,
+            ..Default::default()
+        };
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        assert_eq!(p.env["WINEDEBUG"], CAPTURE_DEBUG_CHANNELS);
+        let r = l.execute_reported(p).unwrap();
+        assert!(r.failed() && !r.running());
+        let msg = r.failure_message().unwrap();
+        assert!(
+            msg.contains("VCRUNTIME140.dll") && msg.contains("vcrun2022"),
+            "{msg}"
+        );
+        assert!(r.log_file.as_ref().unwrap().exists());
+
+        // Attached with capture (the GUI): same explanation.
+        let opts = LaunchOptions {
+            capture: true,
+            ..Default::default()
+        };
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        let r = l.execute_reported(p).unwrap();
+        assert!(r.failure_message().unwrap().contains("VCRUNTIME140.dll"));
+
+        // A silent crash still says something, and a clean run says nothing.
+        set_wine_script(&e, "case \"$1\" in wineboot|reg) exit 0;; esac\nexit 7");
+        let p = l.prepare(Some("b"), run.clone(), &opts).unwrap();
+        let msg = l.execute_reported(p).unwrap().failure_message().unwrap();
+        assert!(msg.contains("exit code 7"), "{msg}");
+        set_wine_script(&e, "exit 0");
+        let p = l.prepare(Some("b"), run, &opts).unwrap();
+        assert!(l.execute_reported(p).unwrap().failure_message().is_none());
+    }
+
     #[test]
     fn old_directx_games_get_classic_resolutions() {
         let mut e = setup(&["wined3d.so"], &[]);
@@ -1288,6 +1664,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_program_is_stopped_at_the_time_limit() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(&e, "case \"$1\" in setup.exe) exec sleep 30;; esac");
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let opts = LaunchOptions {
+            timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let run = RunMode::Exe {
+            program: "setup.exe".into(),
+            args: vec![],
+        };
+        let p = l.prepare(Some("b"), run, &opts).unwrap();
+        let began = Instant::now();
+        let error = l.execute(p).unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn dll_override_parsing_and_merging() {
         let a = parse_dll_overrides("d3d11,dxgi=n,b; winemenubuilder.exe=d ;mshtml=");
         assert_eq!(a.len(), 4);
@@ -1338,6 +1734,48 @@ mod tests {
     }
 
     #[test]
+    fn old_directx_recipe_xinput_switches_to_builtin() {
+        let e = setup(&["wined3d.so"], &[]);
+        set_wine_script(&e, "exit 0");
+        let mut b = e.store.open(Some("b")).unwrap();
+        b.set_bottle_value("TemplateRevision", "3");
+        b.config.set(SECTION_DLL, "xinput1_3", "native,builtin");
+        b.config.set(SECTION_DLL, "d3dx9_43", "native,builtin");
+        b.save().unwrap();
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = RunMode::Exe {
+            program: "game.exe".into(),
+            args: vec![],
+        };
+        let p = l
+            .prepare(Some("b"), run.clone(), &LaunchOptions::default())
+            .unwrap();
+        let ov = parse_dll_overrides(&p.env["WINEDLLOVERRIDES"]);
+        assert!(
+            ov.contains(&("xinput1_3".into(), "builtin".into())),
+            "{ov:?}"
+        );
+        assert!(
+            ov.contains(&("d3dx9_43".into(), "native,builtin".into())),
+            "{ov:?}"
+        );
+        assert_eq!(p.template_steps, vec![UpgradeStep::BuiltinXInput]);
+        l.execute_reported(p).unwrap();
+
+        // Saved: a later deliberate native choice is respected.
+        let mut b = e.store.open(Some("b")).unwrap();
+        assert_eq!(b.config.get(SECTION_DLL, "xinput1_3"), Some("builtin"));
+        assert_eq!(b.template_revision(), TEMPLATE_REVISION);
+        b.config.set(SECTION_DLL, "xinput1_3", "native,builtin");
+        b.save().unwrap();
+        let p = l
+            .prepare(Some("b"), run, &LaunchOptions::default())
+            .unwrap();
+        assert!(parse_dll_overrides(&p.env["WINEDLLOVERRIDES"])
+            .contains(&("xinput1_3".into(), "native,builtin".into())));
+    }
+
+    #[test]
     fn unusable_backend_falls_back_with_warning() {
         let e = setup(&["d3d11.so"], &["lib/external/D3DMetal.framework"]);
         let mut b = e.store.open(Some("b")).unwrap();
@@ -1384,6 +1822,34 @@ mod tests {
         assert!(p.env_remove.contains(&"ROSETTA_ADVERTISE_AVX".to_string()));
         assert!(!p.env.contains_key("XDG_DATA_HOME"));
         assert_eq!(p.argv, [OsString::from("env")]);
+    }
+
+    #[test]
+    fn arm64_host_skips_rosetta_environment() {
+        let e = setup(&["wined3d.so"], &[]);
+        let root = e.runtimes.get("rt").unwrap().root;
+        let l = Launcher::new(&e.settings, &e.store, &e.runtimes);
+        let run = || {
+            l.prepare(
+                Some("b"),
+                RunMode::Unix {
+                    program: "env".into(),
+                    args: vec![],
+                },
+                &LaunchOptions::default(),
+            )
+            .unwrap()
+        };
+        let p = run();
+        assert_eq!(
+            p.env.get("ROSETTA_ADVERTISE_AVX").map(String::as_str),
+            Some("1")
+        );
+        assert!(p.env.contains_key("DOTNET_EnableWriteXorExecute"));
+        crate::runtime::testutil::write_macho(&root.join("bin/wineserver"), "arm64");
+        let p = run();
+        assert!(!p.env.contains_key("ROSETTA_ADVERTISE_AVX"));
+        assert!(!p.env.contains_key("DOTNET_EnableWriteXorExecute"));
     }
 
     #[test]
@@ -1501,7 +1967,7 @@ mod tests {
         assert_eq!(p.env["MTL_HUD_ENABLED"], "1");
         assert_eq!(p.retina_update, Some(true));
         // Bottle predates template revisions: all steps pending.
-        assert_eq!(p.template_steps.len(), 4);
+        assert_eq!(p.template_steps.len(), 5);
         assert_eq!(p.backend, GraphicsBackend::D3DMetal);
         // DLSS either applies or explains why not.
         assert!(
@@ -1538,5 +2004,35 @@ mod tests {
             .any(|w| w.contains("DLSS needs the D3DMetal")));
         assert_eq!(p.retina_update, None);
         assert!(p.template_steps.is_empty());
+    }
+
+    #[test]
+    fn resolve_workdir_converts_windows_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let bottle_path = t.path().join("bottle");
+        let drive_c = bottle_path.join("drive_c");
+        let game_dir = drive_c.join("Games/MyGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(bottle_path.join("dosdevices")).unwrap();
+        symlink("../drive_c", bottle_path.join("dosdevices/c:")).unwrap();
+
+        // Create a minimal bottle
+        fs::write(bottle_path.join(BOTTLE_MARKER), "").unwrap();
+        let bottle = Bottle::open("bottle", &bottle_path).unwrap();
+
+        // Windows path -> Unix path
+        let result = resolve_workdir(Some(Path::new("C:\\Games\\MyGame")), &bottle);
+        assert_eq!(result, Some(game_dir));
+
+        // Unix path passes through unchanged
+        let unix = t.path().join("some/dir");
+        let result = resolve_workdir(Some(unix.as_path()), &bottle);
+        assert_eq!(result, Some(unix));
+
+        // None passes through
+        let result = resolve_workdir(None, &bottle);
+        assert_eq!(result, None);
     }
 }
